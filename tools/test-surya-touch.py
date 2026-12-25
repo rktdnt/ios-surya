@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the surya touch driver (patch 0082) against a simulated NT36672C.
+"""Run the surya touch driver (the *-surya-novatek-touch patch) against a simulated NT36672C.
 
   tools/test-surya-touch.py [--cc "zig cc"] [--fw novatek_ts_huaxing_fw.bin]
 
@@ -59,7 +59,12 @@ static uint32_t gcc[0x60000 / 4], north[0x10000 / 4], west[0x38000 / 4], se[0x40
 static uint8_t mem[0x800080], fw[1 << 20], frame[8192];
 static unsigned fw_len, page, total, txn, rxw, rxr, irq, op, max_rx, frames, downloads;
 static unsigned long long now_ms;
-static int have_node = 1, have_fw = 1, enabled = 1, trim0 = 0x0c, corrupt, stuck, no_edges;
+static int have_node = 1, have_fw = 1, enabled = 1, trim0 = 0x0c, corrupt, stuck;
+/* As measured on the phone: a frame is served to one read, then the info block repeats. */
+static uint8_t ev[128];
+static const uint8_t info[20] = {0xc3, 0x3c, 0x12, 0x24, 0x04, 0x38, 0x09, 0x60, 0x0e, 0x0a,
+	0x00, 0x01, 0x01, 0x01, 0x00, 0x10, 0x00, 0x07, 0xff, 0xff};
+static int booted, pending, serving;
 static int eng_low, threads, hid_events, down[10], hx[10], hy[10];
 static thread_continue_t entry;
 static void (*scenario)(void);
@@ -86,17 +91,16 @@ static void boot_fw(void)
 	CHECK(mem[0x3f30e] & 0x80);
 	CHECK(mem[0x22d50] == 0xae && mem[0x22d60] == 0);
 	if (corrupt) return;
-	mem[0x22d60] = 0xa2;
-	const uint8_t inf[] = {0x21, 0xde, 16, 36, 1080 >> 8, 1080 & 255, 2400 >> 8, 2400 & 255};
-	memcpy(mem + 0x22d78, inf, sizeof(inf));
-	memset(mem + 0x22d00, 0, 65);
+	booted = pending = 1;
+	memset(ev, 0, sizeof(ev));
+	ev[0x60] = 0xa2;
 }
 
 static void ic_write(uint32_t a, uint8_t v)
 {
 	CHECK(a < sizeof(mem));
 	mem[a] = v;
-	if (a == 0x3f0fe && v == 0x69) mem[0x22d60] = 0x11;
+	if (a == 0x3f0fe && v == 0x69) booted = 0;
 	if (a == 0x3f10d && v == 1) boot_fw();
 	if (a == 0x7fff80 && v == 0x5a) eng_low = !(north[8 * 0x400 + 1] & 2) && (north[8 * 0x400] & 0x200);
 }
@@ -130,7 +134,9 @@ uint32_t nvt_rd(vm_offset_t b, uint32_t o)
 		CHECK(rxr < rxw);
 		for (unsigned j = 0; j < 4; j++) {
 			unsigned i = rxr * 4 + j;
-			uint8_t v = i < 2 ? 0xee : mem[page + (frame[0] & 0x7f) + i - 2];
+			unsigned at = (frame[0] & 0x7f) + i - 2;
+			uint8_t v = i < 2 ? 0xee : !booted || page != 0x22d00 ? mem[page + at] :
+			    serving && at < sizeof(ev) ? ev[at] : info[(i - 2) % 20];
 			if (i < total) w |= (uint32_t)v << 8 * j;
 		}
 		rxr++;
@@ -150,6 +156,7 @@ void nvt_wr(vm_offset_t b, uint32_t o, uint32_t v)
 	if (o == 0x618) irq &= ~v;
 	if (o == 0x604 && (v & 2)) { irq |= 1 << 5; total = txn = rxw = rxr = 0; }
 	if (o == 0x600) {
+		if (v >> 27 == 3 && booted && page == 0x22d00) { serving = pending; pending = 0; }
 		op = v >> 27; total = se[0x26c / 4]; txn = rxw = rxr = 0;
 		CHECK((op == 1 || op == 3) && total && total <= sizeof(frame));
 		if (op == 3) CHECK(se[0x270 / 4] == total);
@@ -180,30 +187,42 @@ void sweet_hid_touch(int f, int d, int x, int y) { CHECK(f >= 0 && f < 10); hid_
 
 static void finger(int slot, int id, int state, int x, int y)
 {
-	uint8_t *p = mem + 0x22d00 + slot * 6;
+	uint8_t *p = ev + slot * 6;
 	p[0] = id << 3 | state; p[1] = x >> 4; p[2] = y >> 4; p[3] = (x & 15) << 4 | (y & 15);
+	p[4] = 6; p[5] = 1;
+	pending = 1;
 }
-static void edge(void) { if (!no_edges) north[9 * 0x400 + 3] = 1; }
+static void clear(int v) { memset(ev, v, sizeof(ev)); pending = 1; }
 
-static unsigned step;
+static unsigned step, crash, swipe;
 static void live(void)
 {
 	static unsigned long long t0;
-	if (mem[0x22d60] != 0xa2 || downloads == 0) return;
-	if (!t0) t0 = now_ms;
+	/* The crash pattern stays until the reload; a swipe is a new frame every tick. */
+	if (crash && downloads == 1) clear(0xfd);
+	if (swipe && booted) {
+		clear(0xff); finger(0, 5, 2, 500, 100 + 50 * (int)swipe);
+		swipe = swipe == 20 ? 0 : swipe + 1;
+	}
+	if (!booted) return;
+	if (!t0) t0 = now_ms + 1000;
 	if (now_ms < t0 + step * 200 + 200) return;
 	switch (step++) {
-	case 0: CHECK(!hid_events); finger(0, 1, 1, 540, 2399); edge(); break;
-	case 1: CHECK(down[0] && hx[0] == 540 && hy[0] == 2399);
-		finger(0, 1, 2, 541, 1200); finger(1, 10, 1, 1080, 2400); edge(); break;
+	case 0: CHECK(!hid_events); clear(0xff); finger(0, 1, 1, 540, 2399); break;
+	case 1: CHECK(down[0] && hx[0] == 540 && hy[0] == 2399 && hid_events == 1);  /* held: no new frame */
+		clear(0xff); finger(0, 1, 2, 541, 1200); finger(1, 10, 1, 1080, 2400); break;
 	case 2: CHECK(down[0] && hx[0] == 541 && hy[0] == 1200 && down[9] && hx[9] == 1079 && hy[9] == 2399);
-		finger(0, 1, 3, 541, 1200); edge(); break;
-	case 3: CHECK(!down[0] && down[9]);
-		memset(mem + 0x22d00, 0, 65); break;                       /* release with its edge lost */
-	case 4: CHECK(!down[9]); finger(0, 31, 1, 5, 5); finger(1, 2, 1, 4000, 5); edge(); break;
-	case 5: CHECK(hid_events == 5); memset(mem + 0x22d00, 0xfd, 65); break; /* firmware crash */
-	case 12: CHECK(downloads == 2); finger(0, 3, 1, 7, 9); break;       /* no edge: slow poll */
-	case 13: CHECK(down[2] && hx[2] == 7 && hy[2] == 9); stuck = 1; break; /* bus dies */
+		clear(0xff); finger(0, 10, 2, 1080, 2400); break;          /* finger 1 lifted */
+	case 3: CHECK(!down[0] && down[9]); clear(0xff); break;             /* torn frame: ignored */
+	case 4: CHECK(down[9]); clear(0xff); ev[0] = 0; break;              /* release frame */
+	case 5: CHECK(!down[9] && hid_events == 5);
+		clear(0xff); finger(0, 0, 0, 0, 0); finger(1, 2, 1, 4000, 5); finger(2, 31, 1, 5, 5); break;
+	case 6: CHECK(hid_events == 5); break;
+	case 7: swipe = 1; break;
+	case 8: CHECK(swipe == 0 && down[4] && hid_events >= 5 + 20); clear(0xff); ev[0] = 0; break;
+	case 9: CHECK(!down[4]); crash = 1; break;                          /* firmware crash */
+	case 16: CHECK(downloads == 2); clear(0xff); finger(0, 3, 1, 7, 9); break;
+	case 17: CHECK(down[2] && hx[2] == 7 && hy[2] == 9); stuck = 1; break; /* bus dies */
 	default: break;
 	}
 }
@@ -231,7 +250,7 @@ int main(int argc, char **argv)
 	mem[0x1f64e] = trim0;
 	CHECK(surya_touch_init() && threads == 1 && surya_touch_init() && threads == 1);
 	entry(NULL, 0);
-	if (scenario) CHECK(step >= 14 && !down[2] && eng_low && max_rx <= 16);
+	if (scenario) CHECK(step >= 18 && !down[2] && eng_low && max_rx <= 16);
 	if (trim0 != 0x0c) CHECK(!downloads && frames);
 	if (corrupt) CHECK(downloads == 3 && !hid_events);
 	if (!strcmp(mode, "noproto")) CHECK(!frames);
