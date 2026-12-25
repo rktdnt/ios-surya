@@ -2,8 +2,8 @@
 
 Port of ios-sweet to the POCO X3 NFC, which has the same SM7150 SoC as `sweet`.
 
-**Status (2026-12-26): XNU boots on a surya up to the root mount (one CPU,
-read-only UFS, no iOS root). The touch chip is detected and runs its firmware;
+**Status (2026-12-26): iOS starts on a surya and reaches the Apple logo; the
+home screen is not confirmed yet. The touch chip is detected and runs its firmware;
 finger reports have not been checked.**
 `fastboot boot` accepts the image, the framebuffer console is correct, and the
 shim reads the UFS partition table and finds `userdata`. The touch

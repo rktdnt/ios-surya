@@ -14,7 +14,8 @@
 - iOS root built on Arch. AUR hfsprogs 540.1.linux3-5: `fsck.hfsplus -n` rejects even a fresh volume (EDEADLK in its cache), so mkiosroot.sh ends with an error there; use `-y` as the verdict.
 - Observed 2026-12-26 (second photo): `trim id 0c 00 00 72 66 03`, `running fw=c3/3c grid=18x36 range=1080x2400 err=0`, `ready`; same version and grid as Android reports.
 - Open: `firmware state c3, wanted a2` during the non-fatal wait for a2 (the a0 wait passed). Meaning of c3 unknown.
-- Next: flash the root to userdata (ask the user; erases Android data), boot with ufsrw=1.
+- Flashed 2026-12-26 03:35-03:40 with the user's approval: root image to `userdata`, 24/24 chunks OKAY; fastboot stopped answering afterwards and was re-entered by hand.
+- Booted `shim/out/surya-ios-cpu6.img` (cpus=6, ufsrw=1) at 03:42. Observed by the user: Apple logo. Home screen, finger reports and buttons not confirmed yet. Fallback: `surya-ios-cpu1.img`.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
 
