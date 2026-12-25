@@ -49,6 +49,8 @@ There is no serial port (the debug UART is wired as SPI on this board). The kern
 
 ## How to do it yourself
 
+For the POCO X3 NFC (`surya`), an untested port, see [docs/SURYA.md](docs/SURYA.md).
+
 You need a Redmi Note 10 Pro (`sweet`, global or Indian variant, SM7150) with an **unlocked bootloader**, a Linux PC, and a GitHub account for the kernel build. This is the exact path used for the screenshots above; other variants or firmware may need changes. **Everything on `userdata` is lost.** Bootloaders, recovery, modem and persist partitions are never touched.
 
 ### 0. Back up the phone

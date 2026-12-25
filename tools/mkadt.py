@@ -3,6 +3,10 @@
 
 Only what the early boot path actually reads (see NOTES.md); every MMIO
 address comes from the sweet live FDT. Usage:  mkadt.py OUT.adt [--dump] [--qemu] [--highmem]
+                 [--board surya [--touch-fw novatek_ts_*_fw.bin]]
+
+surya (POCO X3 NFC) shares sweet's SoC, memory map, splash buffer and UFS host;
+its node only carries the touch firmware and keeps sweet's touch driver off.
 """
 import hashlib, os, struct, sys
 
@@ -74,7 +78,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False):
+def build(seed=None, qemu=False, highmem=False, board='sweet', touch_fw=None):
     """qemu=True: same tree, but with QEMU virt's GIC addresses and CNTFRQ (tools/qemu-sweet.py)."""
     phys_base, mem_size = (HIGH_PHYS_BASE, HIGH_MEM_SIZE) if highmem else (PHYS_BASE, MEM_SIZE)
     # Carve the panic log off the top so the kernel never allocates over it.
@@ -219,6 +223,13 @@ def build(seed=None, qemu=False, highmem=False):
         ('opposed-power-vol-buttons', u32(1)),
     ])
 
+    # bsd/dev/surya_touch.c. The node must exist even without firmware: it is
+    # what stops the Goodix driver from driving sweet's rails and GPIOs.
+    board_nodes = []
+    if board == 'surya':
+        board_nodes.append(node('surya-touch', [ph(), ('compatible', cstr('novatek,nt36672c'))] +
+                                ([('firmware', touch_fw)] if touch_fw else [])))
+
     product_props = d22ap_product()
     product = [node('product', [ph()] + product_props)] if product_props else []
 
@@ -231,18 +242,29 @@ def build(seed=None, qemu=False, highmem=False):
     # (iPhone10,3). 'xiaomi,sweet' stays for SweetPlatformExpert matching.
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,sweet') + cstr('qcom,sm7150') + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + (cstr('xiaomi,surya') if board == 'surya' else b'') +
+         cstr('xiaomi,sweet') + cstr('qcom,sm7150') + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
         ('manufacturer', cstr('Apple Inc.')),
         ('#address-cells', u32(2)),
         ('#size-cells', u32(2)),
-    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + product + ([] if qemu else [ufs]))
+    ], [chosen, defaults, cpus, arm_io, fbcon, buttons, pram] + board_nodes + product + ([] if qemu else [ufs]))
 
 
 if __name__ == '__main__':
-    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv)
+    def option(name, default=None):
+        return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+
+    board = option('--board', 'sweet')
+    if board not in ('sweet', 'surya'):
+        sys.exit(f'unknown board {board}')
+    touch_fw = option('--touch-fw')
+    if board == 'surya' and not touch_fw:
+        print('warning: no --touch-fw, the touchscreen will not work', file=sys.stderr)
+    root = build(qemu='--qemu' in sys.argv, highmem='--highmem' in sys.argv, board=board,
+                 touch_fw=open(touch_fw, 'rb').read() if touch_fw else None)
     blob = adt.serialize(root)
     open(sys.argv[1], 'wb').write(blob)
     if '--dump' in sys.argv:

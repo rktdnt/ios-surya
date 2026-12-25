@@ -1,0 +1,828 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@ bsd/dev/sweet_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/surya_touch.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- /dev/null
++++ b/bsd/dev/surya_touch.c
+@@ -0,0 +1,794 @@
++/*
++ * POCO X3 NFC (surya) touch: Novatek NT36672C on QUPv3 SE0, polled FIFO SPI.
++ *
++ * The IC has no flash: the host downloads its firmware into SRAM after every
++ * reset. The image (novatek_ts_{huaxing,tianma}_fw.bin, from the phone's own
++ * /vendor/firmware) arrives as the "firmware" property of the /surya-touch
++ * device-tree node (tools/mkadt.py --board surya --touch-fw FILE).
++ *
++ * Protocol and sequence: drivers/input/touchscreen/nt36xxx_spi in
++ * LineageOS/android_kernel_xiaomi_surya (lineage-22.2). Pins, clocks and SE:
++ * sdmmagpie-pinctrl.dtsi, gcc-sdmmagpie.c, sdmmagpie-qupv3.dtsi, same tree.
++ *
++ * No PMIC or RPMh access: the IC's 1.8 V rail (PM6150 L18A) also feeds the
++ * panel's VDDIO, so it is on for as long as the bootloader's splash is lit.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/errno.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern kern_return_t thread_terminate(thread_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++bool surya_touch_init(void);
++
++#define NVT_SE_PA       0x00880000u     /* wrapper0 SE0 */
++#define NVT_GCC_PA      0x00100000u
++#define NVT_NORTH_PA    0x03900000u     /* TLMM 0x3400000 + NORTH 0x500000 */
++#define NVT_WEST_PA     0x03500000u     /* TLMM 0x3400000 + WEST  0x100000 */
++#define NVT_GCC_VOTE    0x5200cu
++#define NVT_GCC_MASK    (0x1fu << 6)    /* m-ahb, s-ahb, core, core-2x, s0 */
++#define NVT_RCG         0x17034u
++#define NVT_GPIO_RST    8u              /* NORTH, active low */
++#define NVT_GPIO_IRQ    9u              /* NORTH, rising edge per frame */
++#define NVT_GPIO_SPI    49u             /* WEST, 49..52 function qup00 */
++
++#define SE_OUTPUT_CTRL  0x024u
++#define SE_CGC          0x028u
++#define SE_STATUS       0x040u
++#define SE_MCLK         0x048u
++#define SE_FIFO_DIS     0x064u
++#define SE_FW           0x068u
++#define SE_CLK_SEL      0x07cu
++#define SE_SPI_CPHA     0x224u
++#define SE_SPI_LOOP     0x22cu
++#define SE_SPI_CPOL     0x230u
++#define SE_SPI_CS_INV   0x24cu
++#define SE_SPI_CS_SEL   0x250u
++#define SE_BYTE_GRAN    0x254u
++#define SE_DMA          0x258u
++#define SE_SPI_TRANS    0x25cu
++#define SE_TX_PACK0     0x260u
++#define SE_TX_PACK1     0x264u
++#define SE_SPI_WORD     0x268u
++#define SE_TX_LEN       0x26cu
++#define SE_RX_LEN       0x270u
++#define SE_SPI_DELAYS   0x278u
++#define SE_RX_PACK0     0x284u
++#define SE_RX_PACK1     0x288u
++#define SE_CMD          0x600u
++#define SE_CTRL         0x604u
++#define SE_IRQ          0x610u
++#define SE_IRQ_EN       0x614u
++#define SE_IRQ_CLR      0x618u
++#define SE_TX           0x700u
++#define SE_RX           0x780u
++#define SE_TX_COUNT     0x800u
++#define SE_RX_COUNT     0x804u
++#define SE_TX_WM        0x80cu
++#define SE_RX_WM        0x810u
++#define SE_RX_RFR       0x814u
++#define SE_HW_TX        0xe24u
++#define SE_HW_RX        0xe28u
++
++#define SE_DONE         (1u << 0)
++#define SE_ABORTED      (1u << 5)
++#define SE_ERRORS       (0x3eu | (3u << 24) | (3u << 28))
++#define SE_PACK0        0x0007f8feu     /* 4 x 8 bit, MSB first, byte 0 first */
++#define SE_PACK1        0x000ffefeu
++#define SPI_TX_ONLY     1u
++#define SPI_FULL_DUPLEX 3u
++
++/* NT36672C (trim 0c..726603) uses the NT36675 memory map, hw_crc == 2. */
++#define NVT_TRIM        0x1f64eu
++#define NVT_SWRST       0x3f0feu
++#define NVT_SPI_FAST    0x3f310u
++#define NVT_ENG_RST     0x7fff80u
++#define NVT_EVENT       0x22d00u
++#define NVT_BOOT_RDY    0x3f10du
++#define NVT_G_ILM_CRC   0x3f100u
++#define NVT_G_DLM_CRC   0x3f104u
++#define NVT_ILM_LEN     0x3f118u
++#define NVT_ILM_DES     0x3f128u
++#define NVT_DLM_DES     0x3f12cu
++#define NVT_DLM_LEN     0x3f130u
++#define NVT_CRC_FLAG    0x3f133u
++#define NVT_CRC_EN      0x3f30eu
++#define NVT_EV_CMD      0x50u
++#define NVT_EV_RESET    0x60u
++#define NVT_EV_INFO     0x78u
++
++#define NVT_CHUNK       4096u
++#define NVT_PARTS       32u
++#define NVT_REPORT      65u
++#define NVT_FINGERS     10u
++#define NVT_W           1080
++#define NVT_H           2400
++#define NVT_TICK_MS     8u
++
++struct nvt_part {
++	uint32_t bin, sram, size, crc;
++};
++
++static struct {
++	vm_offset_t se, gcc, north, west;
++	const uint8_t *fw;
++	uint32_t fw_len;
++	struct nvt_part part[NVT_PARTS];
++	unsigned parts, tx_depth;
++	uint32_t irq;
++	bool started, dead;
++	uint32_t active;
++	int x[NVT_FINGERS], y[NVT_FINGERS];
++} nv;
++static int nvt_sleep_chan;
++
++#ifdef SURYA_TOUCH_HOST_TEST
++extern uint32_t nvt_rd(vm_offset_t base, uint32_t off);
++extern void nvt_wr(vm_offset_t base, uint32_t off, uint32_t val);
++#else
++static uint32_t
++nvt_rd(vm_offset_t base, uint32_t off)
++{
++	uint32_t v = *(volatile uint32_t *)(base + off);
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return v;
++}
++
++static void
++nvt_wr(vm_offset_t base, uint32_t off, uint32_t val)
++{
++	__asm__ volatile("dmb oshst" ::: "memory");
++	*(volatile uint32_t *)(base + off) = val;
++	__asm__ volatile("dsb osh" ::: "memory");
++}
++#endif
++
++static void
++nvt_sleep(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&nvt_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static bool
++nvt_wait_clear(vm_offset_t base, uint32_t off, uint32_t mask)
++{
++	for (unsigned i = 0; i < 5000; ++i) {
++		if (!(nvt_rd(base, off) & mask)) {
++			return true;
++		}
++		delay(1);
++	}
++	return false;
++}
++
++/* cfg = function << 2 | pull | (mA / 2 - 1) << 6 | output enable << 9 */
++static void
++nvt_pin(vm_offset_t tile, unsigned pin, uint32_t cfg)
++{
++	uint32_t off = pin * 0x1000u;
++	nvt_wr(tile, off, (nvt_rd(tile, off) & ~0x3ffu) | cfg);
++}
++
++static void
++nvt_reset_pin(bool high)
++{
++	nvt_wr(nv.north, NVT_GPIO_RST * 0x1000u + 4u, high ? 2u : 0u);
++	nvt_pin(nv.north, NVT_GPIO_RST, 3u | (3u << 6) | (1u << 9));
++}
++
++static bool
++nvt_clocks(void)
++{
++	static const uint32_t branches[] = {0x17004, 0x17008, 0x1700c, 0x17014, 0x17030};
++
++	nvt_wr(nv.gcc, NVT_GCC_VOTE, nvt_rd(nv.gcc, NVT_GCC_VOTE) | NVT_GCC_MASK);
++	uint32_t dfs = nvt_rd(nv.gcc, NVT_RCG + 0x14u);
++	uint32_t cfg = nvt_rd(nv.gcc, NVT_RCG + 4u);
++	printf("SURYA TOUCH: gcc vote=%#x cfg=%#x dfs=%#x\n",
++	    nvt_rd(nv.gcc, NVT_GCC_VOTE), cfg, dfs);
++	if (dfs & 1u) {
++		/* CLK_SEL 0 selects DFS level 0. Do not alter its table. */
++		cfg = nvt_rd(nv.gcc, NVT_RCG + 0x1cu);
++		if ((cfg & 0x371fu) != 1u) {
++			printf("SURYA TOUCH: DFS level0=%#x is not XO/1\n", cfg);
++			return false;
++		}
++	} else {
++		/* 19.2 MHz crystal, divider 1: no PLL or voltage change. */
++		nvt_wr(nv.gcc, NVT_RCG + 4u, (cfg & ~(0x371fu | (1u << 20))) | 1u);
++		nvt_wr(nv.gcc, NVT_RCG, nvt_rd(nv.gcc, NVT_RCG) | 1u);
++		if (!nvt_wait_clear(nv.gcc, NVT_RCG, 1u)) {
++			printf("SURYA TOUCH: RCG update timeout\n");
++			return false;
++		}
++	}
++	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); ++i) {
++		if (!nvt_wait_clear(nv.gcc, branches[i], 1u << 31)) {
++			printf("SURYA TOUCH: GCC branch %#x halted\n", branches[i]);
++			return false;
++		}
++	}
++	return true;
++}
++
++static bool
++nvt_se_init(void)
++{
++	uint32_t fw = nvt_rd(nv.se, SE_FW), status = nvt_rd(nv.se, SE_STATUS);
++	uint32_t tx = nvt_rd(nv.se, SE_HW_TX), rx = nvt_rd(nv.se, SE_HW_RX);
++	uint32_t nofifo = nvt_rd(nv.se, SE_FIFO_DIS);
++
++	printf("SURYA TOUCH: se0 fw=%#x proto=%u status=%#x tx=%#x rx=%#x fifo-off=%#x\n",
++	    fw, (fw >> 8) & 0xffu, status, tx, rx, nofifo);
++	if (((fw >> 8) & 0xffu) != 1u || (nofifo & 1u) ||
++	    ((tx >> 24) & 0x3fu) != 32u || ((rx >> 24) & 0x3fu) != 32u ||
++	    ((tx >> 16) & 0x3fu) < 4u || ((rx >> 16) & 0x3fu) < 4u) {
++		printf("SURYA TOUCH: SE0 is not an SPI engine with 32-bit FIFOs\n");
++		return false;
++	}
++	if (status & 0x1001u) {
++		printf("SURYA TOUCH: SE0 busy\n");
++		return false;
++	}
++	/* The RX FIFO bounds a full-duplex burst as much as the TX one does. */
++	nv.tx_depth = MIN((tx >> 16) & 0x3fu, (rx >> 16) & 0x3fu) - 1u;
++
++	nvt_wr(nv.se, 0xe18, 0);        /* no GSI events */
++	nvt_wr(nv.se, 0xe1c, 0);        /* no external IRQ; local status is polled */
++	nvt_wr(nv.se, 0x644, 0);
++	nvt_wr(nv.se, SE_IRQ_CLR, 0xffffffffu);
++	nvt_wr(nv.se, 0x648, 0xffffffffu);
++	nvt_wr(nv.se, SE_DMA, 0);
++	nvt_wr(nv.se, SE_CGC, nvt_rd(nv.se, SE_CGC) | 0x7fu);
++	nvt_wr(nv.se, 0xe30, nvt_rd(nv.se, 0xe30) | 0x0fu);
++	nvt_wr(nv.se, SE_OUTPUT_CTRL, 0x7f);
++	nvt_wr(nv.se, 0x20, 1);
++	/* SPI mode 0, chip select 0, 19.2 / 3 = 6.4 MHz (the IC allows 8). */
++	nvt_wr(nv.se, SE_CLK_SEL, 0);
++	nvt_wr(nv.se, SE_MCLK, (3u << 4) | 1u);
++	nvt_wr(nv.se, SE_SPI_LOOP, 0);
++	nvt_wr(nv.se, SE_SPI_CPHA, 0);
++	nvt_wr(nv.se, SE_SPI_CPOL, 0);
++	nvt_wr(nv.se, SE_SPI_CS_SEL, 0);
++	nvt_wr(nv.se, SE_SPI_CS_INV, 0);
++	nvt_wr(nv.se, SE_SPI_DELAYS, 0);
++	nvt_wr(nv.se, SE_SPI_TRANS, nvt_rd(nv.se, SE_SPI_TRANS) & ~1u);
++	nvt_wr(nv.se, SE_SPI_WORD, (nvt_rd(nv.se, SE_SPI_WORD) & ~0x3ffu) | (8u - 4u));
++	nvt_wr(nv.se, SE_BYTE_GRAN, 0);
++	nvt_wr(nv.se, SE_TX_PACK0, SE_PACK0);
++	nvt_wr(nv.se, SE_TX_PACK1, SE_PACK1);
++	nvt_wr(nv.se, SE_RX_PACK0, SE_PACK0);
++	nvt_wr(nv.se, SE_RX_PACK1, SE_PACK1);
++	nvt_wr(nv.se, SE_TX_WM, 0);
++	nvt_wr(nv.se, SE_RX_WM, 0);
++	nvt_wr(nv.se, SE_RX_RFR, ((rx >> 16) & 0x3fu) - 2u);
++	nvt_wr(nv.se, SE_IRQ_EN, SE_DONE | SE_ERRORS | (7u << 26) | (1u << 30));
++	if ((nvt_rd(nv.se, SE_TX_COUNT) & 0xfffffffu) ||
++	    (nvt_rd(nv.se, SE_RX_COUNT) & 0x1ffffffu)) {
++		printf("SURYA TOUCH: inherited FIFO data\n");
++		return false;
++	}
++	return true;
++}
++
++static void
++nvt_abort(void)
++{
++	bool done = false;
++	nvt_wr(nv.se, SE_CTRL, 2);
++	for (unsigned i = 0; i < 5000 && !done; ++i) {
++		done = (nvt_rd(nv.se, SE_IRQ) & SE_ABORTED) != 0;
++		delay(1);
++	}
++	for (unsigned i = 0; i < 64 && (nvt_rd(nv.se, SE_RX_COUNT) & 0x1ffffffu); ++i) {
++		(void)nvt_rd(nv.se, SE_RX);
++	}
++	nvt_wr(nv.se, SE_IRQ_CLR, 0xffffffffu);
++	if (!done || !nvt_wait_clear(nv.se, SE_STATUS, 1u) ||
++	    (nvt_rd(nv.se, SE_TX_COUNT) & 0xfffffffu)) {
++		nv.dead = true;
++		printf("SURYA TOUCH: SPI abort failed status=%#x irq=%#x; stopping\n",
++		    nvt_rd(nv.se, SE_STATUS), nvt_rd(nv.se, SE_IRQ));
++	}
++}
++
++/*
++ * One chip-select frame: command byte, then len payload bytes. For a read
++ * (rx != NULL) the IC inserts one dummy byte after the command.
++ */
++static int
++nvt_xfer(uint8_t cmd, const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	const uint32_t total = len + (rx ? 2u : 1u);
++	const uint32_t words = (total + 3u) / 4u;
++	uint32_t sent = 0, got = 0;
++	unsigned idle = 0;
++
++	if (nv.dead) {
++		return EIO;
++	}
++	if (!nvt_wait_clear(nv.se, SE_STATUS, 1u)) {
++		nv.dead = true;
++		return EBUSY;
++	}
++	nvt_wr(nv.se, SE_IRQ_CLR, 0xffffffffu);
++	nvt_wr(nv.se, SE_TX_LEN, total);
++	if (rx) {
++		nvt_wr(nv.se, SE_RX_LEN, total);
++	}
++	nvt_wr(nv.se, SE_CMD, (rx ? SPI_FULL_DUPLEX : SPI_TX_ONLY) << 27);
++	while (idle < 20000) {
++		bool progress = false;
++		uint32_t irq = nvt_rd(nv.se, SE_IRQ);
++		nv.irq = irq;
++		if (irq & SE_ERRORS) {
++			break;
++		}
++		if (rx) {
++			uint32_t count = nvt_rd(nv.se, SE_RX_COUNT) & 0x1ffffffu;
++			for (; count && got < words; --count, ++got) {
++				uint32_t w = nvt_rd(nv.se, SE_RX);
++				for (uint32_t j = 0; j < 4; ++j) {
++					uint32_t i = got * 4u + j;
++					if (i >= 2 && i < total) {
++						rx[i - 2] = (uint8_t)(w >> (8u * j));
++					}
++				}
++				progress = true;
++			}
++		}
++		if (irq & SE_DONE) {
++			nvt_wr(nv.se, SE_IRQ_CLR, irq);
++			if (sent == words && (!rx || got == words)) {
++				return 0;
++			}
++			break;
++		}
++		uint32_t level = rx ? sent - got : nvt_rd(nv.se, SE_TX_COUNT) & 0xfffffffu;
++		for (; sent < words && level < nv.tx_depth; ++sent, ++level) {
++			uint32_t w = 0;
++			for (uint32_t j = 0; j < 4; ++j) {
++				uint32_t i = sent * 4u + j;
++				uint8_t b = i == 0 ? cmd : (tx && i <= len ? tx[i - 1] : 0);
++				w |= (uint32_t)b << (8u * j);
++			}
++			nvt_wr(nv.se, SE_TX, w);
++			progress = true;
++		}
++		if (progress) {
++			idle = 0;
++		} else {
++			++idle;
++			delay(1);
++		}
++	}
++	printf("SURYA TOUCH: SPI %s len=%u failed irq=%#x tx=%u rx=%u/%u\n",
++	    rx ? "read" : "write", len, nv.irq, sent, got, words);
++	nvt_abort();
++	return EIO;
++}
++
++/* The bus addresses 128-byte windows; bursts run past the window end. */
++static int
++nvt_page(uint32_t addr)
++{
++	const uint8_t p[2] = {(uint8_t)(addr >> 15), (uint8_t)(addr >> 7)};
++	return nvt_xfer(0xff, p, NULL, sizeof(p));
++}
++
++static int
++nvt_write(uint32_t addr, const uint8_t *buf, uint32_t len)
++{
++	int err = nvt_page(addr);
++	return err ? err : nvt_xfer((uint8_t)(0x80u | (addr & 0x7fu)), buf, NULL, len);
++}
++
++static int
++nvt_read(uint32_t addr, uint8_t *buf, uint32_t len)
++{
++	int err = nvt_page(addr);
++	return err ? err : nvt_xfer((uint8_t)(addr & 0x7fu), NULL, buf, len);
++}
++
++static int
++nvt_write8(uint32_t addr, uint8_t v)
++{
++	return nvt_write(addr, &v, 1);
++}
++
++static int
++nvt_write_le(uint32_t addr, uint32_t v, uint32_t len)
++{
++	const uint8_t b[4] = {(uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24)};
++	return nvt_write(addr, b, len);
++}
++
++static uint32_t
++nvt_le32(const uint8_t *p)
++{
++	return p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
++}
++
++static int
++nvt_bootloader_reset(void)
++{
++	int err = nvt_write8(NVT_SWRST, 0x69);
++	nvt_sleep(5);
++	return err ? err : nvt_write8(NVT_SPI_FAST, 0);
++}
++
++/* Validate the image and list its partitions: ILM, DLM, info, overlays. */
++static bool
++nvt_parse(void)
++{
++	const uint8_t *fw = nv.fw;
++	const uint32_t len = nv.fw_len;
++	uint32_t end = 0;
++
++	for (uint32_t s = len / 4096u; s > 0 && !end; --s) {
++		const uint8_t *flag = fw + s * 4096u - 3u;
++		if (!memcmp(flag, "NVT", 3) || !memcmp(flag, "MOD", 3)) {
++			end = s * 4096u;
++		}
++	}
++	if (!end || fw[end - 4096u] + fw[end - 4095u] != 0xff) {
++		printf("SURYA TOUCH: not a Novatek image (%u bytes)\n", len);
++		return false;
++	}
++	uint32_t header = nvt_le32(fw);
++	if (header < 0x30 || header > 0x30 + (NVT_PARTS - 2u) * 16u) {
++		printf("SURYA TOUCH: bad image header size %#x\n", header);
++		return false;
++	}
++	unsigned info = (header - 0x30u + 15u) / 16u;
++	unsigned ovly = (fw[0x28] & 0x10u) ? fw[0x28] & 0x0fu : 0;
++	nv.parts = 2u + info + ovly;
++	if (nv.parts > NVT_PARTS) {
++		printf("SURYA TOUCH: too many partitions (%u)\n", nv.parts);
++		return false;
++	}
++	for (unsigned i = 0; i < nv.parts; ++i) {
++		struct nvt_part *p = &nv.part[i];
++		if (i < 2) {
++			p->bin = nvt_le32(fw + i * 12u);
++			p->sram = nvt_le32(fw + i * 12u + 4u);
++			p->size = nvt_le32(fw + i * 12u + 8u);
++			p->crc = nvt_le32(fw + 0x18u + i * 4u);
++		} else {
++			uint32_t pos = i < 2u + info ? 0x30u + 16u * (i - 2u) :
++			    nv.part[1].bin + 16u * (i - 2u - info);
++			if (pos > len - 16u) {
++				printf("SURYA TOUCH: partition table out of range\n");
++				return false;
++			}
++			p->sram = nvt_le32(fw + pos);
++			p->size = nvt_le32(fw + pos + 4u);
++			p->bin = nvt_le32(fw + pos + 8u);
++			p->crc = nvt_le32(fw + pos + 12u);
++		}
++		/* size is "last byte offset": size + 1 bytes are transferred. */
++		if (p->size && (p->size >= len || p->bin > len - p->size - 1u)) {
++			printf("SURYA TOUCH: partition %u out of range\n", i);
++			return false;
++		}
++	}
++	printf("SURYA TOUCH: firmware %u bytes, version %#x, %u partitions\n",
++	    len, fw[end - 4096u], nv.parts);
++	return true;
++}
++
++static int
++nvt_set_crc(const struct nvt_part *p, uint32_t des, uint32_t len, uint32_t golden)
++{
++	int err = nvt_write_le(des, p->sram, 3);
++	err = err ? err : nvt_write_le(len, p->size & 0x1ffffu, 3);
++	return err ? err : nvt_write_le(golden, p->crc, 4);
++}
++
++static int
++nvt_wait_state(uint8_t want, unsigned tries)
++{
++	uint8_t st[5] = {0};
++	for (unsigned i = 0; i <= tries; ++i) {
++		int err = nvt_read(NVT_EVENT + NVT_EV_RESET, st, sizeof(st));
++		if (err) {
++			return err;
++		}
++		if (st[0] >= want && st[0] <= 0xaf) {
++			return 0;
++		}
++		nvt_sleep(10);
++	}
++	printf("SURYA TOUCH: firmware state %02x, wanted %02x\n", st[0], want);
++	return ETIMEDOUT;
++}
++
++static int
++nvt_download_once(void)
++{
++	uint8_t v = 0;
++	int err = nvt_bootloader_reset();
++
++	for (unsigned i = 0; !err && i < nv.parts; ++i) {
++		const struct nvt_part *p = &nv.part[i];
++		uint32_t left = p->size ? p->size + 1u : 0;
++		for (uint32_t off = 0; !err && left; ) {
++			uint32_t n = MIN(left, NVT_CHUNK);
++			err = nvt_write(p->sram + off, nv.fw + p->bin + off, n);
++			off += n;
++			left -= n;
++		}
++	}
++	err = err ? err : nvt_set_crc(&nv.part[0], NVT_ILM_DES, NVT_ILM_LEN, NVT_G_ILM_CRC);
++	err = err ? err : nvt_set_crc(&nv.part[1], NVT_DLM_DES, NVT_DLM_LEN, NVT_G_DLM_CRC);
++	/* Boot loader CRC on, stale state cleared, firmware CRC on, go. */
++	err = err ? err : nvt_read(NVT_CRC_EN, &v, 1);
++	err = err ? err : nvt_write8(NVT_CRC_EN, v | 0x80u);
++	err = err ? err : nvt_write8(NVT_EVENT + NVT_EV_RESET, 0);
++	err = err ? err : nvt_write8(NVT_EVENT + NVT_EV_CMD, 0xae);
++	err = err ? err : nvt_write8(NVT_BOOT_RDY, 1);
++	nvt_sleep(5);
++	err = err ? err : nvt_wait_state(0xa0, 10);
++	if (err && !nv.dead) {
++		(void)nvt_read(NVT_CRC_FLAG, &v, 1);
++		printf("SURYA TOUCH: download failed %d, crc done=%u ilm-bad=%u dlm-bad=%u\n",
++		    err, (v >> 2) & 1u, v & 1u, (v >> 1) & 1u);
++	}
++	return err;
++}
++
++static int
++nvt_download(void)
++{
++	int err = EIO;
++	uint8_t info[16] = {0};
++
++	for (unsigned i = 0; i < 3 && err && !nv.dead; ++i) {
++		err = nvt_download_once();
++	}
++	if (err) {
++		return err;
++	}
++	(void)nvt_wait_state(0xa2, 50);         /* baseline ready; not fatal */
++	err = nvt_read(NVT_EVENT + NVT_EV_INFO, info, sizeof(info));
++	printf("SURYA TOUCH: running fw=%02x/%02x grid=%ux%u range=%ux%u err=%d\n",
++	    info[0], info[1], info[2], info[3],
++	    ((unsigned)info[4] << 8) | info[5], ((unsigned)info[6] << 8) | info[7], err);
++	return err;
++}
++
++static bool
++nvt_probe(void)
++{
++	uint8_t id[6] = {0};
++
++	nvt_reset_pin(false);
++	nvt_sleep(1);
++	(void)nvt_write8(NVT_ENG_RST, 0x5a);    /* sent with the reset line low */
++	nvt_sleep(1);
++	nvt_reset_pin(true);
++	nvt_sleep(10);
++	for (unsigned i = 0; i < 5 && !nv.dead; ++i) {
++		if (!nvt_bootloader_reset() && !nvt_read(NVT_TRIM, id, sizeof(id))) {
++			printf("SURYA TOUCH: trim id %02x %02x %02x %02x %02x %02x\n",
++			    id[0], id[1], id[2], id[3], id[4], id[5]);
++			/* Others in the family have different SRAM maps: do not guess. */
++			if (id[0] == 0x0c && id[3] == 0x72 && id[4] == 0x66 && id[5] == 0x03) {
++				return true;
++			}
++		}
++		nvt_sleep(10);
++	}
++	printf("SURYA TOUCH: NT36672C not found\n");
++	return false;
++}
++
++static void
++nvt_report(uint32_t mask, const int *x, const int *y)
++{
++	for (unsigned i = 0; i < NVT_FINGERS; ++i) {
++		uint32_t bit = 1u << i;
++		if (mask & bit) {
++			if (!(nv.active & bit) || x[i] != nv.x[i] || y[i] != nv.y[i]) {
++				sweet_hid_touch((int)i, 1, x[i], y[i]);
++			}
++			nv.x[i] = x[i];
++			nv.y[i] = y[i];
++		} else if (nv.active & bit) {
++			sweet_hid_touch((int)i, 0, nv.x[i], nv.y[i]);
++		}
++	}
++	nv.active = mask;
++}
++
++/* EAGAIN: the firmware's watchdog pattern instead of a report. */
++static int
++nvt_poll(void)
++{
++	uint8_t buf[NVT_REPORT];
++	int x[NVT_FINGERS] = {0}, y[NVT_FINGERS] = {0};
++	uint32_t mask = 0;
++	unsigned bad = 0;
++	int err = nvt_read(NVT_EVENT, buf, sizeof(buf));
++
++	if (err) {
++		return err;
++	}
++	for (unsigned i = 0; i < 6; ++i) {
++		bad += buf[i] == 0xfd || buf[i] == 0xfe;
++	}
++	if (bad == 6) {
++		return EAGAIN;
++	}
++	for (unsigned i = 0; i < NVT_FINGERS; ++i) {
++		const uint8_t *p = buf + i * 6u;
++		unsigned id = p[0] >> 3, state = p[0] & 7u;
++		int px = (p[1] << 4) | (p[3] >> 4), py = (p[2] << 4) | (p[3] & 15);
++		if (id == 0 || id > NVT_FINGERS || (state != 1 && state != 2) ||
++		    px > NVT_W || py > NVT_H) {
++			continue;
++		}
++		mask |= 1u << (id - 1u);
++		x[id - 1u] = MIN(px, NVT_W - 1);
++		y[id - 1u] = MIN(py, NVT_H - 1);
++	}
++	nvt_report(mask, x, y);
++	return 0;
++}
++
++/* Latch rising edges in TLMM's status bit; no interrupt is ever routed. */
++static void
++nvt_edge_setup(void)
++{
++	const uint32_t off = NVT_GPIO_IRQ * 0x1000u;
++	nvt_pin(nv.north, NVT_GPIO_IRQ, 3u | (3u << 6));
++	nvt_wr(nv.north, off + 8u, (nvt_rd(nv.north, off + 8u) & ~0x1fu) |
++	    (1u << 1) | (1u << 2) | (1u << 4));
++	nvt_wr(nv.north, off + 0xcu, 0);
++}
++
++static bool
++nvt_edge(void)
++{
++	const uint32_t off = NVT_GPIO_IRQ * 0x1000u + 0xcu;
++	if (!(nvt_rd(nv.north, off) & 1u)) {
++		return false;
++	}
++	nvt_wr(nv.north, off, 0);
++	return true;
++}
++
++/* One tick of the main loop; false stops the driver. */
++static bool
++nvt_tick(void)
++{
++	static unsigned quiet, watchdog, errors, reloads, missed;
++	bool edge = nvt_edge();
++	uint32_t before = nv.active;
++
++	/*
++	 * Read on each frame edge. Without one, still look every 40 ms while a
++	 * finger is down and every 96 ms otherwise, so a lost edge cannot leave
++	 * a stuck contact; if edges never come at all, poll every tick.
++	 */
++	++quiet;
++	if (!edge && missed < 3 && quiet < (nv.active ? 5u : 12u)) {
++		return true;
++	}
++	quiet = 0;
++	int err = nvt_poll();
++	if (edge) {
++		missed = 0;
++	} else if (!err && !before && nv.active && ++missed == 3) {
++		printf("SURYA TOUCH: no edges on GPIO9; polling every %u ms\n", NVT_TICK_MS);
++	}
++	watchdog = err == EAGAIN ? watchdog + 1u : 0;
++	errors = err && err != EAGAIN ? errors + 1u : 0;
++	if (watchdog > 10 || errors > 10) {
++		nvt_report(0, nv.x, nv.y);
++		watchdog = errors = 0;
++		if (++reloads > 5) {
++			printf("SURYA TOUCH: too many firmware reloads; stopping\n");
++			return false;
++		}
++		printf("SURYA TOUCH: firmware stopped (err=%d); reloading\n", err);
++		(void)nvt_download();
++	}
++	return !nv.dead;
++}
++
++static void
++nvt_thread(void *arg, wait_result_t result)
++{
++	unsigned delay_s = 45;
++	(void)arg;
++	(void)result;
++	/* Start late, as sweet_touch.c: a bus hang then leaves a log behind. */
++	(void)PE_parse_boot_argn("suryatouchdelay", &delay_s, sizeof(delay_s));
++	printf("SURYA TOUCH: starting in %u s\n", delay_s);
++	nvt_sleep(delay_s * 1000u);
++	nv.gcc = ml_io_map(NVT_GCC_PA, 0x60000);
++	nv.north = ml_io_map(NVT_NORTH_PA, 0x10000);
++	nv.west = ml_io_map(NVT_WEST_PA, 0x38000);
++	nv.se = ml_io_map(NVT_SE_PA, 0x4000);
++	if (!nv.gcc || !nv.north || !nv.west || !nv.se) {
++		printf("SURYA TOUCH: MMIO mapping failed\n");
++		goto out;
++	}
++	if (!nvt_clocks() || !nvt_se_init()) {
++		goto out;
++	}
++	for (unsigned i = 0; i < 4; ++i) {
++		nvt_pin(nv.west, NVT_GPIO_SPI + i, (2u << 2) | (2u << 6)); /* qup00, 6 mA */
++	}
++	nvt_edge_setup();
++	if (!nvt_probe() || nvt_download()) {
++		goto out;
++	}
++	printf("SURYA TOUCH: ready\n");
++	while (nvt_tick()) {
++		nvt_sleep(NVT_TICK_MS);
++	}
++	nvt_report(0, nv.x, nv.y);
++out:
++	printf("SURYA TOUCH: stopped\n");
++	(void)thread_terminate(current_thread());
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/*
++ * True when the device tree says this is a surya, whatever happens next: the
++ * caller must then not start sweet's Goodix driver, which votes a 3.2 V rail
++ * and drives GPIOs that are wired to other parts here.
++ */
++bool
++surya_touch_init(void)
++{
++	DTEntry node;
++	void const *prop = NULL;
++	unsigned int size = 0;
++	int enabled = 1;
++	thread_t thread;
++
++	if (SecureDTLookupEntry(NULL, "/surya-touch", &node) != kSuccess) {
++		return false;
++	}
++	if (nv.started) {
++		return true;
++	}
++	nv.started = true;
++	(void)PE_parse_boot_argn("suryatouch", &enabled, sizeof(enabled));
++	if (!enabled) {
++		printf("SURYA TOUCH: disabled (suryatouch=0)\n");
++		return true;
++	}
++	if (SecureDTGetProperty(node, "firmware", &prop, &size) != kSuccess ||
++	    size < 4096 || size > 0x100000) {
++		printf("SURYA TOUCH: no firmware in the device tree (mkadt.py --touch-fw)\n");
++		return true;
++	}
++	nv.fw = (const uint8_t *)prop;
++	nv.fw_len = size;
++	if (!nvt_parse()) {
++		return true;
++	}
++	kern_return_t kr = kernel_thread_start(nvt_thread, NULL, &thread);
++	if (kr == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	} else {
++		printf("SURYA TOUCH: kernel_thread_start failed %d\n", kr);
++	}
++	return true;
++}
++#endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/bsd/dev/sweet_touch.c
++++ b/bsd/dev/sweet_touch.c
+@@ -21,6 +21,8 @@ extern kern_return_t thread_terminate(thread_t);
+ extern int sweet_rpmh_vreg_enable(const char *res, unsigned mv);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void sweet_touch_init(void);
++/* bsd/dev/surya_touch.c: true if this is a POCO X3 NFC. */
++extern bool surya_touch_init(void);
+ 
+ #define TOUCH_SE_PA      0x00a84000u
+ #define TOUCH_GCC_PA     0x00100000u
+@@ -640,6 +642,9 @@ sweet_touch_init(void)
+ {
+ 	int enabled = 1;
+ 	thread_t thread;
++	if (surya_touch_init()) {
++		return;
++	}
+ 	if (st.started) {
+ 		return;
+ 	}

@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Run the surya touch driver (patch 0082) against a simulated NT36672C.
+
+  tools/test-surya-touch.py [--cc "zig cc"] [--fw novatek_ts_huaxing_fw.bin]
+
+Extracts bsd/dev/surya_touch.c from the patch, compiles it for the host with
+stub kernel headers and drives it through a register-level model of the GENI
+SPI engine, TLMM and the touch IC. It proves the driver's logic against the
+vendor protocol as we read it, not the hardware.
+"""
+import argparse, glob, os, shlex, struct, subprocess, sys, tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+STUB = r'''
+#pragma once
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#undef EAGAIN
+#undef ETIMEDOUT
+#undef EIO
+#undef EBUSY
+#define EIO 5
+#define EBUSY 16
+#define EAGAIN 35
+#define ETIMEDOUT 60
+#define MIN(a, b) ((a) < (b) ? (a) : (b))
+#define NSEC_PER_MSEC 1000000u
+#define THREAD_UNINT 0
+#define THREAD_CONTINUE_NULL NULL
+#define KERN_SUCCESS 0
+#define kSuccess 1
+typedef uintptr_t vm_offset_t; typedef size_t vm_size_t;
+typedef int kern_return_t, wait_result_t; typedef void *thread_t; typedef void *DTEntry;
+typedef void (*thread_continue_t)(void *, wait_result_t);
+void delay(int us);
+void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out);
+int assert_wait_deadline(void *e, int how, uint64_t d);
+int thread_block(thread_continue_t c);
+kern_return_t kernel_thread_start(thread_continue_t c, void *arg, thread_t *t);
+void thread_deallocate(thread_t t);
+thread_t current_thread(void);
+bool PE_parse_boot_argn(const char *name, void *out, int size);
+int SecureDTLookupEntry(const DTEntry s, const char *p, DTEntry *e);
+int SecureDTGetProperty(const DTEntry e, const char *n, void const **v, unsigned int *size);
+'''
+
+SIM = r'''
+#include <assert.h>
+#include <stdlib.h>
+#include "sys/param.h"
+#define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
+bool surya_touch_init(void);
+enum { GCC = 0x100000, NORTH = 0x3900000, WEST = 0x3500000, SE = 0x880000 };
+static uint32_t gcc[0x60000 / 4], north[0x10000 / 4], west[0x38000 / 4], se[0x4000 / 4];
+static uint8_t mem[0x800080], fw[1 << 20], frame[8192];
+static unsigned fw_len, page, total, txn, rxw, rxr, irq, op, max_rx, frames, downloads;
+static unsigned long long now_ms;
+static int have_node = 1, have_fw = 1, enabled = 1, trim0 = 0x0c, corrupt, stuck, no_edges;
+static int eng_low, threads, hid_events, down[10], hx[10], hy[10];
+static thread_continue_t entry;
+static void (*scenario)(void);
+
+static uint32_t le(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint32_t le24(uint32_t a) { return le(mem + a) & 0xffffff; }
+
+static void boot_fw(void)
+{
+	/* Everything the image lists must be in SRAM, and the CRC bank must match it. */
+	unsigned info = (le(fw) - 0x30) / 16, ovly = fw[0x28] & 0x10 ? fw[0x28] & 15 : 0;
+	downloads++;
+	for (unsigned i = 0; i < 2 + info + ovly; i++) {
+		uint32_t bin, sram, size;
+		if (i < 2) { bin = le(fw + 12 * i); sram = le(fw + 12 * i + 4); size = le(fw + 12 * i + 8); }
+		else {
+			const uint8_t *p = i < 2 + info ? fw + 0x30 + 16 * (i - 2) : fw + le(fw + 12) + 16 * (i - 2 - info);
+			sram = le(p); size = le(p + 4); bin = le(p + 8);
+		}
+		if (size) CHECK(!memcmp(mem + sram, fw + bin, size + 1));
+	}
+	CHECK(le24(0x3f128) == le(fw + 4) && le24(0x3f118) == le(fw + 8) && le(mem + 0x3f100) == le(fw + 0x18));
+	CHECK(le24(0x3f12c) == le(fw + 16) && le24(0x3f130) == le(fw + 20) && le(mem + 0x3f104) == le(fw + 0x1c));
+	CHECK(mem[0x3f30e] & 0x80);
+	CHECK(mem[0x22d50] == 0xae && mem[0x22d60] == 0);
+	if (corrupt) return;
+	mem[0x22d60] = 0xa2;
+	const uint8_t inf[] = {0x21, 0xde, 16, 36, 1080 >> 8, 1080 & 255, 2400 >> 8, 2400 & 255};
+	memcpy(mem + 0x22d78, inf, sizeof(inf));
+	memset(mem + 0x22d00, 0, 65);
+}
+
+static void ic_write(uint32_t a, uint8_t v)
+{
+	CHECK(a < sizeof(mem));
+	mem[a] = v;
+	if (a == 0x3f0fe && v == 0x69) mem[0x22d60] = 0x11;
+	if (a == 0x3f10d && v == 1) boot_fw();
+	if (a == 0x7fff80 && v == 0x5a) eng_low = !(north[8 * 0x400 + 1] & 2) && (north[8 * 0x400] & 0x200);
+}
+
+static void frame_done(void)
+{
+	frames++;
+	if (op == 1) {
+		if (frame[0] == 0xff) { CHECK(total == 3); page = frame[1] << 15 | frame[2] << 7; }
+		else {
+			CHECK(frame[0] & 0x80);
+			for (unsigned i = 1; i < total; i++) ic_write(page + (frame[0] & 0x7f) + i - 1, frame[i]);
+		}
+	}
+	irq |= 1;
+}
+
+uint32_t nvt_rd(vm_offset_t b, uint32_t o)
+{
+	if (b == GCC) return gcc[o / 4] | (o >= 0x17004 && o <= 0x17030 && !(gcc[0x5200c / 4] & (0x1f << 6)) ? 1u << 31 : 0);
+	if (b == NORTH) return north[o / 4];
+	if (b == WEST) return west[o / 4];
+	CHECK(b == SE);
+	switch (o) {
+	case 0x40: return total && txn < total;
+	case 0x610: return irq;
+	case 0x800: return 0;
+	case 0x804: return op == 3 ? rxw - rxr : 0;
+	case 0x780: {
+		uint32_t w = 0;
+		CHECK(rxr < rxw);
+		for (unsigned j = 0; j < 4; j++) {
+			unsigned i = rxr * 4 + j;
+			uint8_t v = i < 2 ? 0xee : mem[page + (frame[0] & 0x7f) + i - 2];
+			if (i < total) w |= (uint32_t)v << 8 * j;
+		}
+		rxr++;
+		return w;
+	}
+	default: return se[o / 4];
+	}
+}
+
+void nvt_wr(vm_offset_t b, uint32_t o, uint32_t v)
+{
+	if (b == GCC) { gcc[o / 4] = o == 0x17034 ? v & ~1u : v; return; }
+	if (b == NORTH) { CHECK(o / 0x1000 == 8 || o / 0x1000 == 9); north[o / 4] = v; return; }
+	if (b == WEST) { CHECK(o / 0x1000 >= 49 && o / 0x1000 <= 52); west[o / 4] = v; return; }
+	CHECK(b == SE);
+	se[o / 4] = v;
+	if (o == 0x618) irq &= ~v;
+	if (o == 0x604 && (v & 2)) { irq |= 1 << 5; total = txn = rxw = rxr = 0; }
+	if (o == 0x600) {
+		op = v >> 27; total = se[0x26c / 4]; txn = rxw = rxr = 0;
+		CHECK((op == 1 || op == 3) && total && total <= sizeof(frame));
+		if (op == 3) CHECK(se[0x270 / 4] == total);
+		CHECK(se[0x260 / 4] == 0x7f8fe && se[0x264 / 4] == 0xffefe && se[0x268 / 4] == 4);
+		CHECK((west[52 * 0x400] & 0x3ff) == (2 << 2 | 2 << 6));
+	}
+	if (o == 0x700) {
+		CHECK(txn < total);
+		for (unsigned j = 0; j < 4 && txn < total; j++) frame[txn++] = v >> 8 * j;
+		if (op == 3) { rxw++; if (rxw - rxr > max_rx) max_rx = rxw - rxr; CHECK(rxw - rxr <= 16); }
+		if (txn >= total && !stuck) frame_done();
+	}
+}
+
+void delay(int us) { (void)us; }
+void clock_interval_to_deadline(uint32_t n, uint32_t s, uint64_t *d) { (void)s; *d = n; now_ms += n; }
+int assert_wait_deadline(void *e, int h, uint64_t d) { (void)e; (void)h; (void)d; return 0; }
+int thread_block(thread_continue_t c) { (void)c; if (scenario) scenario(); return 0; }
+kern_return_t kernel_thread_start(thread_continue_t c, void *a, thread_t *t) { (void)a; entry = c; threads++; *t = &threads; return 0; }
+void thread_deallocate(thread_t t) { (void)t; }
+kern_return_t thread_terminate(thread_t t) { (void)t; return 0; }
+thread_t current_thread(void) { return &threads; }
+vm_offset_t ml_io_map(vm_offset_t a, vm_size_t s) { (void)s; return a; }
+bool PE_parse_boot_argn(const char *n, void *o, int s) { (void)s; if (!strcmp(n, "suryatouch")) *(int *)o = enabled; return true; }
+int SecureDTLookupEntry(const DTEntry s, const char *p, DTEntry *e) { (void)s; *e = mem; return !strcmp(p, "/surya-touch") && have_node; }
+int SecureDTGetProperty(const DTEntry e, const char *n, void const **v, unsigned int *z) { (void)e; *v = fw; *z = fw_len; return !strcmp(n, "firmware") && have_fw; }
+void sweet_hid_touch(int f, int d, int x, int y) { CHECK(f >= 0 && f < 10); hid_events++; down[f] = d; hx[f] = x; hy[f] = y; }
+
+static void finger(int slot, int id, int state, int x, int y)
+{
+	uint8_t *p = mem + 0x22d00 + slot * 6;
+	p[0] = id << 3 | state; p[1] = x >> 4; p[2] = y >> 4; p[3] = (x & 15) << 4 | (y & 15);
+}
+static void edge(void) { if (!no_edges) north[9 * 0x400 + 3] = 1; }
+
+static unsigned step;
+static void live(void)
+{
+	static unsigned long long t0;
+	if (mem[0x22d60] != 0xa2 || downloads == 0) return;
+	if (!t0) t0 = now_ms;
+	if (now_ms < t0 + step * 200 + 200) return;
+	switch (step++) {
+	case 0: CHECK(!hid_events); finger(0, 1, 1, 540, 2399); edge(); break;
+	case 1: CHECK(down[0] && hx[0] == 540 && hy[0] == 2399);
+		finger(0, 1, 2, 541, 1200); finger(1, 10, 1, 1080, 2400); edge(); break;
+	case 2: CHECK(down[0] && hx[0] == 541 && hy[0] == 1200 && down[9] && hx[9] == 1079 && hy[9] == 2399);
+		finger(0, 1, 3, 541, 1200); edge(); break;
+	case 3: CHECK(!down[0] && down[9]);
+		memset(mem + 0x22d00, 0, 65); break;                       /* release with its edge lost */
+	case 4: CHECK(!down[9]); finger(0, 31, 1, 5, 5); finger(1, 2, 1, 4000, 5); edge(); break;
+	case 5: CHECK(hid_events == 5); memset(mem + 0x22d00, 0xfd, 65); break; /* firmware crash */
+	case 12: CHECK(downloads == 2); finger(0, 3, 1, 7, 9); break;       /* no edge: slow poll */
+	case 13: CHECK(down[2] && hx[2] == 7 && hy[2] == 9); stuck = 1; break; /* bus dies */
+	default: break;
+	}
+}
+
+int main(int argc, char **argv)
+{
+	setvbuf(stdout, NULL, _IONBF, 0);
+	const char *mode = argv[1];
+	FILE *f = fopen(argv[2], "rb");
+	CHECK(argc == 3 && f);
+	fw_len = (unsigned)fread(fw, 1, sizeof(fw), f);
+	fclose(f);
+	se[0x68 / 4] = 1 << 8;
+	se[0xe24 / 4] = se[0xe28 / 4] = 32u << 24 | 16u << 16;
+	const uint8_t id[6] = {0, 1, 2, 0x72, 0x66, 3};
+	if (!strcmp(mode, "nonode")) { have_node = 0; CHECK(!surya_touch_init() && !threads); return 0; }
+	if (!strcmp(mode, "nofw")) { have_fw = 0; CHECK(surya_touch_init() && !threads); return 0; }
+	if (!strcmp(mode, "off")) { enabled = 0; CHECK(surya_touch_init() && !threads); return 0; }
+	if (!strcmp(mode, "badfw")) { CHECK(surya_touch_init() && !threads); return 0; }
+	if (!strcmp(mode, "otheric")) trim0 = 0x0a;
+	if (!strcmp(mode, "badcrc")) corrupt = 1;
+	if (!strcmp(mode, "noproto")) se[0x68 / 4] = 3 << 8;
+	if (!strcmp(mode, "live")) scenario = live;
+	memcpy(mem + 0x1f64e, id, 6);
+	mem[0x1f64e] = trim0;
+	CHECK(surya_touch_init() && threads == 1 && surya_touch_init() && threads == 1);
+	entry(NULL, 0);
+	if (scenario) CHECK(step >= 14 && !down[2] && eng_low && max_rx <= 16);
+	if (trim0 != 0x0c) CHECK(!downloads && frames);
+	if (corrupt) CHECK(downloads == 3 && !hid_events);
+	if (!strcmp(mode, "noproto")) CHECK(!frames);
+	return 0;
+}
+'''
+
+
+def image():
+    """A synthetic image in Novatek's layout: ILM, DLM, 3 info, 2 overlays."""
+    size = 0x20000
+    b = bytearray((i * 7 + (i >> 8) * 13) & 0xff for i in range(size))
+    header = 0x30 + 3 * 16
+    ilm, dlm = 0x1000, 0xc000
+    struct.pack_into('<3I3I2I', b, 0, header, 0, 0x9fff, dlm, 0x20000, 0x1fff, 0x11223344, 0x55667788)
+    # The ILM's file offset doubles as the header size, so it starts right behind it.
+    b[0x20:0x30] = bytes(16)
+    b[0x28] = 0x12
+    struct.pack_into('<4I', b, 0x30, 0x24000, 0x7ff, 0xe000, 1)
+    struct.pack_into('<4I', b, 0x40, 0x25000, 0, 0, 0)          # reserved
+    struct.pack_into('<4I', b, 0x50, 0x26001, 0x100, 0xf003, 2)  # unaligned
+    struct.pack_into('<4I', b, dlm, 0x30000, 0xfff, 0x10000, 3)
+    struct.pack_into('<4I', b, dlm + 16, 0x32000, 0xfff, 0x11000, 4)
+    end = 0x1f000
+    b[end - 4096], b[end - 4095] = 0x21, 0xde
+    b[end - 3:end] = b'NVT'
+    b[size - 3:size] = b'\0\0\0'
+    return bytes(b)
+
+
+def driver_source():
+    patch = glob.glob(os.path.join(ROOT, 'xnu/patches/0082-*.patch'))[0]
+    lines = open(patch, encoding='utf-8').read().splitlines()
+    start = lines.index('+++ b/bsd/dev/surya_touch.c') + 2
+    out = []
+    for line in lines[start:]:
+        if not line.startswith('+'):
+            break
+        out.append(line[1:])
+    return '\n'.join(out) + '\n'
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--cc', default=os.environ.get('CC', 'cc'))
+    ap.add_argument('--fw', help='real firmware instead of the synthetic image')
+    a = ap.parse_args()
+    cc = shlex.split(a.cc)
+    good = open(a.fw, 'rb').read() if a.fw else image()
+    bad = bytearray(good)
+    struct.pack_into('<I', bad, 8, 0xffffffff)      # ILM size overflows
+    with tempfile.TemporaryDirectory() as d:
+        for h in ('sys/param.h', 'sys/systm.h', 'sys/errno.h', 'kern/clock.h', 'kern/thread.h',
+                  'kern/sched_prim.h', 'machine/machine_routines.h', 'pexpert/pexpert.h',
+                  'pexpert/device_tree.h'):
+            p = os.path.join(d, h)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            open(p, 'w').write(STUB if h == 'sys/param.h' else '#include "sys/param.h"\n')
+        for name, data in (('drv.c', driver_source()), ('sim.c', SIM)):
+            open(os.path.join(d, name), 'w').write(data)
+        open(os.path.join(d, 'good.bin'), 'wb').write(good)
+        open(os.path.join(d, 'bad.bin'), 'wb').write(bad)
+        open(os.path.join(d, 'junk.bin'), 'wb').write(b'\xff' * 8192)
+        exe = os.path.join(d, 'sim.exe')
+        flags = ['-std=gnu11', '-g', '-O1', '-Wall', '-Wextra', '-I', d, '-DARM64_BOARD_CONFIG_SWEET',
+                 '-DSURYA_TOUCH_HOST_TEST', '-fsanitize=undefined', '-fno-sanitize-recover=all']
+        subprocess.run(cc + flags + ['-Werror', '-Wmissing-prototypes', '-c', os.path.join(d, 'drv.c'),
+                                     '-o', os.path.join(d, 'drv.o')], check=True)
+        subprocess.run(cc + flags + [os.path.join(d, 'sim.c'), os.path.join(d, 'drv.o'), '-o', exe], check=True)
+        failed = 0
+        for mode, fw in (('live', 'good'), ('nonode', 'good'), ('nofw', 'good'), ('off', 'good'),
+                         ('badfw', 'bad'), ('badfw', 'junk'), ('otheric', 'good'), ('badcrc', 'good'),
+                         ('noproto', 'good')):
+            r = subprocess.run([exe, mode, os.path.join(d, fw + '.bin')], capture_output=True, text=True, timeout=30)
+            print(f"{'ok  ' if r.returncode == 0 else 'FAIL'} {mode} ({fw})")
+            if r.returncode:
+                print(r.stdout[-4000:] + r.stderr[-2000:])
+            elif mode == 'live':
+                print('\n'.join('     ' + l for l in r.stdout.splitlines()[:9]))
+            failed += r.returncode != 0
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
