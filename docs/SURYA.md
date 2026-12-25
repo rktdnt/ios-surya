@@ -2,13 +2,10 @@
 
 Port of ios-sweet to the POCO X3 NFC, which has the same SM7150 SoC as `sweet`.
 
-**Status (2026-12-26): iOS starts on a surya and reaches the Apple logo; the
-home screen is not confirmed yet. The touch chip is detected and runs its firmware;
-finger reports have not been checked.**
+**Status (2026-12-26): iOS boots on a surya to the lock screen and touch
+works. The first boot took more than 7 minutes.**
 `fastboot boot` accepts the image, the framebuffer console is correct, and the
-shim reads the UFS partition table and finds `userdata`. The touch
-driver's report handling has only run against a simulator
-(`tools/test-surya-touch.py`).
+shim reads the UFS partition table and finds `userdata`. 
 
 ## What differs from sweet
 

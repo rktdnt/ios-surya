@@ -15,7 +15,8 @@
 - Observed 2026-12-26 (second photo): `trim id 0c 00 00 72 66 03`, `running fw=c3/3c grid=18x36 range=1080x2400 err=0`, `ready`; same version and grid as Android reports.
 - Open: `firmware state c3, wanted a2` during the non-fatal wait for a2 (the a0 wait passed). Meaning of c3 unknown.
 - Flashed 2026-12-26 03:35-03:40 with the user's approval: root image to `userdata`, 24/24 chunks OKAY; fastboot stopped answering afterwards and was re-entered by hand.
-- Booted `shim/out/surya-ios-cpu6.img` (cpus=6, ufsrw=1) at 03:42. Observed by the user: Apple logo. Home screen, finger reports and buttons not confirmed yet. Fallback: `surya-ios-cpu1.img`.
+- Booted `shim/out/surya-ios-cpu6.img` (cpus=6, ufsrw=1) at 03:42. Observed by the user: Apple logo for more than 7 minutes on the first boot, then the lock screen, and **touch works**. Home screen and buttons not reported yet. Fallback: `surya-ios-cpu1.img`.
+- GPU: the user asked for a graphics driver using UniXNU/NativeMetal. It targets Adreno 740/750 on iOS 27 and needs UniXNU's Adreno740 kernel driver. `nonrootus/ios-sweet_k6a` drives the same Adreno 618 on iOS 16 through OpenGL ES (patches 0082-0225); its patches 0001-0081 equal ours, and our 0082 conflicts there only in bsd/conf/files.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
 
