@@ -2,11 +2,12 @@
 
 Port of ios-sweet to the POCO X3 NFC, which has the same SM7150 SoC as `sweet`.
 
-**Status (2026-12-26): the boot shim runs on a surya; XNU has not been tried.**
+**Status (2026-12-26): XNU boots on a surya up to the root mount (one CPU,
+read-only UFS, no iOS root). Touch on the real chip is not confirmed yet.**
 `fastboot boot` accepts the image, the framebuffer console is correct, and the
 shim reads the UFS partition table and finds `userdata`. The touch
-driver has only run against a simulator (`tools/test-surya-touch.py`), and the
-kernel with patch 0082 has not been built by CI yet.
+driver parses its firmware on the phone; the chip protocol has only run
+against a simulator (`tools/test-surya-touch.py`).
 
 ## What differs from sweet
 
@@ -71,6 +72,12 @@ python3 tools/build-surya-boot.py --boot-img backup/boot.img --payload shim/out/
 
 In the kernel log, touch lines start with `SURYA TOUCH:`; `ready` means the
 firmware is running.
+
+## Kernel test without erasing Android
+
+With `rd=ufsroot0 ufsrw=0 rootrw=0 sweetlog=0 suryatouchdelay=5` the kernel
+refuses every UFS write. Mounting Android's `userdata` fails and is retried
+every 5 s, which leaves time for the touch driver to report on the screen.
 
 ## Driver test
 
