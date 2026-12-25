@@ -49,7 +49,7 @@ adb pull /vendor/firmware/novatek_ts_huaxing_fw.bin backup/
 
 **Diagnostics first.** This image has no iOS and no kernel. The shim shows
 its UFS probe on a red screen, only reads storage, and resets to fastboot after
-about 3.5 minutes:
+about 3.5 minutes. On the one surya tried, Android came up instead of fastboot:
 
 ```sh
 python3 tools/build-surya-boot.py --boot-img backup/boot.img -o shim/out/surya-diag.img
