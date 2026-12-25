@@ -3,11 +3,12 @@
 Port of ios-sweet to the POCO X3 NFC, which has the same SM7150 SoC as `sweet`.
 
 **Status (2026-12-26): XNU boots on a surya up to the root mount (one CPU,
-read-only UFS, no iOS root). Touch on the real chip is not confirmed yet.**
+read-only UFS, no iOS root). The touch chip is detected and runs its firmware;
+finger reports have not been checked.**
 `fastboot boot` accepts the image, the framebuffer console is correct, and the
 shim reads the UFS partition table and finds `userdata`. The touch
-driver parses its firmware on the phone; the chip protocol has only run
-against a simulator (`tools/test-surya-touch.py`).
+driver's report handling has only run against a simulator
+(`tools/test-surya-touch.py`).
 
 ## What differs from sweet
 

@@ -6,13 +6,15 @@
 
 - Done: patch 0082 (NT36672C SPI touch), `mkadt.py --board surya`, `build-surya-boot.py`, CI moved to macos-15.
 - Observed: driver passes `test-surya-touch.py` with a synthetic and a real Huaxing image; strict aarch64 compile of the driver against stub headers is clean; 0082 applies on 0001-0081; shim links with Zig; live DT of one surya matches the addresses in docs/SURYA.md.
-- NOT done: touch confirmed on hardware, SMP, iOS root boot.
+- NOT done: finger reports on hardware, SMP, iOS root boot.
 - Guess, to verify: buttons, USB, backlight and display power behave as on sweet.
 - Observed 2026-12-26: `fastboot boot shim/out/surya-diag.img` works (photo): splash framebuffer OK, UFS TUR/CAP/READ rc=0, 4K blocks, GPT read, userdata lba=0x284a18 size 0xb4fd MiB. This path does not run the shim's MMU/GIC/SMP tests.
 - CI run 51839405353 (fork, macos-15) built `kernel.development.sweet` with 0082; it has no chained fixups, pointers are plain VAs.
 - Observed 2026-12-26 (photo): XNU boots with `cpus=1 ufsrw=0`: framebuffer, GIC SGI, timer, UFS OK; root mount fails as expected on Android's userdata; last touch line seen is "starting in 5 s" (photo taken before the driver started).
 - iOS root built on Arch. AUR hfsprogs 540.1.linux3-5: `fsck.hfsplus -n` rejects even a fresh volume (EDEADLK in its cache), so mkiosroot.sh ends with an error there; use `-y` as the verdict.
-- Next: photo of the later `SURYA TOUCH:` lines, then flash the root (ask the user).
+- Observed 2026-12-26 (second photo): `trim id 0c 00 00 72 66 03`, `running fw=c3/3c grid=18x36 range=1080x2400 err=0`, `ready`; same version and grid as Android reports.
+- Open: `firmware state c3, wanted a2` during the non-fatal wait for a2 (the a0 wait passed). Meaning of c3 unknown.
+- Next: flash the root to userdata (ask the user; erases Android data), boot with ufsrw=1.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
 
