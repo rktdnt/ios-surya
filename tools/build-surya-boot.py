@@ -7,7 +7,7 @@
 Same result as shim/build.sh, but needs only Python and Zig (its bundled
 clang/lld), so it also runs on Windows. The DTB and the OS version field come
 from the phone's own boot.img. Without --payload the image runs the shim's
-diagnostics (screen, GIC, SMP, UFS) and resets; nothing on the phone changes.
+read-only UFS probe and resets after ~3.5 min; nothing on the phone changes.
 """
 import argparse, gzip, hashlib, os, struct, subprocess, sys
 

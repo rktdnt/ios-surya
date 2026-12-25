@@ -6,9 +6,10 @@
 
 - Done: patch 0082 (NT36672C SPI touch), `mkadt.py --board surya`, `build-surya-boot.py`, CI moved to macos-15.
 - Observed: driver passes `test-surya-touch.py` with a synthetic and a real Huaxing image; strict aarch64 compile of the driver against stub headers is clean; 0082 applies on 0001-0081; shim links with Zig; live DT of one surya matches the addresses in docs/SURYA.md.
-- NOT done: CI build with 0082, any boot on a surya (not even the diagnostic shim), iOS root image, `research/ipsw-x/d22ap.adt`.
+- NOT done: CI build with 0082, any XNU boot on a surya, iOS root image, `research/ipsw-x/d22ap.adt`.
 - Guess, to verify: buttons, USB, backlight and display power behave as on sweet.
-- Next: `fastboot boot shim/out/surya-diag.img` (ask the user), then a CI run from a fork.
+- Observed 2026-12-26: `fastboot boot shim/out/surya-diag.img` works (photo): splash framebuffer OK, UFS TUR/CAP/READ rc=0, 4K blocks, GPT read, userdata lba=0x284a18 size 0xb4fd MiB. This path does not run the shim's MMU/GIC/SMP tests.
+- Next: CI run from a fork.
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
 

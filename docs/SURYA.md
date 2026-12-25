@@ -2,7 +2,9 @@
 
 Port of ios-sweet to the POCO X3 NFC, which has the same SM7150 SoC as `sweet`.
 
-**Status (2026-12-26): no part of this has booted on a surya yet.** The touch
+**Status (2026-12-26): the boot shim runs on a surya; XNU has not been tried.**
+`fastboot boot` accepts the image, the framebuffer console is correct, and the
+shim reads the UFS partition table and finds `userdata`. The touch
 driver has only run against a simulator (`tools/test-surya-touch.py`), and the
 kernel with patch 0082 has not been built by CI yet.
 
@@ -45,9 +47,9 @@ adb shell 'grep -o "nt36672c_[a-z]*" /proc/cmdline'      # huaxing or tianma
 adb pull /vendor/firmware/novatek_ts_huaxing_fw.bin backup/
 ```
 
-**Diagnostics first.** This image has no iOS and no kernel. The shim shows CPU,
-GIC and UFS results on the screen, only reads storage, and returns to fastboot
-by itself:
+**Diagnostics first.** This image has no iOS and no kernel. The shim shows
+its UFS probe on a red screen, only reads storage, and resets to fastboot after
+about 3.5 minutes:
 
 ```sh
 python3 tools/build-surya-boot.py --boot-img backup/boot.img -o shim/out/surya-diag.img
