@@ -227,6 +227,16 @@ static void live(void)
 	}
 }
 
+/* The IC still runs firmware from the previous boot: use it, download nothing. */
+static void kept(void)
+{
+	static unsigned n;
+	if (++n == 300) { clear(0xff); finger(0, 1, 1, 10, 20); }
+	if (n == 400) CHECK(down[0] && hx[0] == 10 && hy[0] == 20 && !downloads);
+	if (n == 5000) { CHECK(down[0]); clear(0xff); ev[0] = 0; }
+	if (n == 5100) { CHECK(!down[0]); stuck = 1; }
+}
+
 int main(int argc, char **argv)
 {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -246,11 +256,13 @@ int main(int argc, char **argv)
 	if (!strcmp(mode, "badcrc")) corrupt = 1;
 	if (!strcmp(mode, "noproto")) se[0x68 / 4] = 3 << 8;
 	if (!strcmp(mode, "live")) scenario = live;
+	if (!strcmp(mode, "kept")) { scenario = kept; booted = 1; }
 	memcpy(mem + 0x1f64e, id, 6);
 	mem[0x1f64e] = trim0;
 	CHECK(surya_touch_init() && threads == 1 && surya_touch_init() && threads == 1);
 	entry(NULL, 0);
-	if (scenario) CHECK(step >= 18 && !down[2] && eng_low && max_rx <= 16);
+	if (scenario == kept) CHECK(!downloads && hid_events == 2);
+	if (scenario == live) CHECK(step >= 18 && !down[2] && eng_low && max_rx <= 16);
 	if (trim0 != 0x0c) CHECK(!downloads && frames);
 	if (corrupt) CHECK(downloads == 3 && !hid_events);
 	if (!strcmp(mode, "noproto")) CHECK(!frames);
@@ -321,7 +333,7 @@ def main():
                                      '-o', os.path.join(d, 'drv.o')], check=True)
         subprocess.run(cc + flags + [os.path.join(d, 'sim.c'), os.path.join(d, 'drv.o'), '-o', exe], check=True)
         failed = 0
-        for mode, fw in (('live', 'good'), ('nonode', 'good'), ('nofw', 'good'), ('off', 'good'),
+        for mode, fw in (('live', 'good'), ('kept', 'good'), ('nonode', 'good'), ('nofw', 'good'), ('off', 'good'),
                          ('badfw', 'bad'), ('badfw', 'junk'), ('otheric', 'good'), ('badcrc', 'good'),
                          ('noproto', 'good')):
             r = subprocess.run([exe, mode, os.path.join(d, fw + '.bin')], capture_output=True, text=True, timeout=30)
@@ -329,7 +341,7 @@ def main():
             if r.returncode:
                 print(r.stdout[-4000:] + r.stderr[-2000:])
             elif mode == 'live':
-                print('\n'.join('     ' + l for l in r.stdout.splitlines()[:9]))
+                print('\n'.join('     ' + l for l in r.stdout.splitlines()[:24]))
             failed += r.returncode != 0
     return 1 if failed else 0
 

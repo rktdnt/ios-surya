@@ -5,8 +5,9 @@ Port of ios-sweet to the POCO X3 NFC, which has the same SM7150 SoC as `sweet`.
 **Status (2026-12-26): iOS boots on a surya to the lock screen. Touch did
 not work in that build.** The driver took the info block the NT36672C repeats
 between frames for a report, which held a phantom finger at (579, 72). Frames are
-served to one read each. The fix passes the simulator, which now models this, and
-has not been booted yet.
+served to one read each. Fixing that was not enough: booted, the driver still
+sees no finger, so the cause is open. The driver now tries three ways to start
+the IC and logs the raw reports.
 
 ## What differs from sweet
 

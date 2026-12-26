@@ -10,7 +10,7 @@
  bsd/dev/unix_startup.c			standard
 --- /dev/null
 +++ b/bsd/dev/surya_touch.c
-@@ -0,0 +1,782 @@
+@@ -0,0 +1,873 @@
 +/*
 + * POCO X3 NFC (surya) touch: Novatek NT36672C on QUPv3 SE0, polled FIFO SPI.
 + *
@@ -139,7 +139,8 @@
 +	uint32_t irq;
 +	bool started, dead;
 +	uint8_t info[8];
-+	uint32_t active, frames, downs;
++	uint32_t active, frames, downs, dumps, ints;
++	uint8_t last[12];
 +	int x[NVT_FINGERS], y[NVT_FINGERS];
 +} nv;
 +static int nvt_sleep_chan;
@@ -529,6 +530,40 @@
 +}
 +
 +static int
++nvt_get_info(void)
++{
++	uint8_t info[16] = {0}, buf[NVT_REPORT];
++	unsigned odd = 0, first = 0;
++	int err = EIO;
++
++	/* The first read may still return the reset state; the version has its complement. */
++	for (unsigned i = 0; i < 20; ++i) {
++		err = nvt_read(NVT_EVENT + NVT_EV_INFO, info, sizeof(info));
++		if (err || info[0] + info[1] == 0xff) {
++			break;
++		}
++		nvt_sleep(10);
++	}
++	if (!err && info[0] + info[1] != 0xff) {
++		err = EIO;
++	}
++	memcpy(nv.info, info, sizeof(nv.info));
++	printf("SURYA TOUCH: running fw=%02x/%02x grid=%ux%u range=%ux%u err=%d\n",
++	    info[0], info[1], info[2], info[3],
++	    ((unsigned)info[4] << 8) | info[5], ((unsigned)info[6] << 8) | info[7], err);
++	/* The block repeats every 20 bytes, so a long burst can be checked. */
++	if (!err && !nvt_read(NVT_EVENT, buf, sizeof(buf))) {
++		for (unsigned i = 0; i < sizeof(buf); ++i) {
++			if (i % 20u < sizeof(info) && buf[i] != info[i % 20u] && !odd++) {
++				first = i;
++			}
++		}
++		printf("SURYA TOUCH: burst check: %u odd bytes, first at %u\n", odd, first);
++	}
++	return err;
++}
++
++static int
 +nvt_download_once(void)
 +{
 +	uint8_t v = 0;
@@ -566,7 +601,6 @@
 +nvt_download(void)
 +{
 +	int err = EIO;
-+	uint8_t info[16] = {0};
 +
 +	for (unsigned i = 0; i < 3 && err && !nv.dead; ++i) {
 +		err = nvt_download_once();
@@ -574,42 +608,33 @@
 +	if (err) {
 +		return err;
 +	}
-+	/* The first read may still return the reset state; the version has its complement. */
-+	for (unsigned i = 0; i < 20; ++i) {
-+		err = nvt_read(NVT_EVENT + NVT_EV_INFO, info, sizeof(info));
-+		if (err || info[0] + info[1] == 0xff) {
-+			break;
-+		}
-+		nvt_sleep(10);
-+	}
-+	if (!err && info[0] + info[1] != 0xff) {
-+		err = EIO;
-+	}
-+	memcpy(nv.info, info, sizeof(nv.info));
-+	printf("SURYA TOUCH: running fw=%02x/%02x grid=%ux%u range=%ux%u err=%d\n",
-+	    info[0], info[1], info[2], info[3],
-+	    ((unsigned)info[4] << 8) | info[5], ((unsigned)info[6] << 8) | info[7], err);
-+	return err;
++	return nvt_get_info();
 +}
 +
++/*
++ * how 0: keep the firmware the IC already runs (it survives a warm reboot).
++ * how 1: pulse the reset line only.  how 2: reset and download, as the vendor.
++ */
 +static bool
-+nvt_probe(void)
++nvt_start(unsigned how)
 +{
 +	uint8_t id[6] = {0};
 +
-+	nvt_reset_pin(false);
-+	nvt_sleep(1);
-+	(void)nvt_write8(NVT_ENG_RST, 0x5a);    /* sent with the reset line low */
-+	nvt_sleep(1);
-+	nvt_reset_pin(true);
-+	nvt_sleep(10);
++	if (how) {
++		nvt_reset_pin(false);
++		nvt_sleep(1);
++		(void)nvt_write8(NVT_ENG_RST, 0x5a);    /* sent with the reset line low */
++		nvt_sleep(1);
++		nvt_reset_pin(true);
++		nvt_sleep(how == 1 ? 100 : 10);
++	}
 +	for (unsigned i = 0; i < 5 && !nv.dead; ++i) {
-+		if (!nvt_bootloader_reset() && !nvt_read(NVT_TRIM, id, sizeof(id))) {
++		if ((how < 2 || !nvt_bootloader_reset()) && !nvt_read(NVT_TRIM, id, sizeof(id))) {
 +			printf("SURYA TOUCH: trim id %02x %02x %02x %02x %02x %02x\n",
 +			    id[0], id[1], id[2], id[3], id[4], id[5]);
 +			/* Others in the family have different SRAM maps: do not guess. */
 +			if (id[0] == 0x0c && id[3] == 0x72 && id[4] == 0x66 && id[5] == 0x03) {
-+				return true;
++				return !(how == 2 ? nvt_download() : nvt_get_info());
 +			}
 +		}
 +		nvt_sleep(10);
@@ -657,6 +682,13 @@
 +
 +	if (err) {
 +		return err;
++	}
++	if (memcmp(buf, nv.last, sizeof(nv.last)) && nv.dumps < 150) {
++		++nv.dumps;
++		memcpy(nv.last, buf, sizeof(nv.last));
++		printf("SURYA TOUCH: raw %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x\n",
++		    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5],
++		    buf[6], buf[7], buf[8], buf[9], buf[10], buf[11]);
 +	}
 +	for (unsigned i = 0; i < 6; ++i) {
 +		bad += buf[i] == 0xfd || buf[i] == 0xfe;
@@ -709,6 +741,47 @@
 +	return !nv.dead;
 +}
 +
++/* The frame line: TLMM latches rising edges; the level is a second opinion. */
++static bool
++nvt_edge(void)
++{
++	static uint32_t before;
++	const uint32_t off = NVT_GPIO_IRQ * 0x1000u;
++	uint32_t level = nvt_rd(nv.north, off + 4u) & 1u;
++	bool edge = (nvt_rd(nv.north, off + 0xcu) & 1u) || (level && !before);
++
++	before = level;
++	nvt_wr(nv.north, off + 0xcu, 0);
++	nv.ints += edge;
++	return edge;
++}
++
++/* 12 s of polling, then 12 s of reading on the frame line only. True: fingers seen. */
++static bool
++nvt_try(unsigned how)
++{
++	for (unsigned gated = 0; gated < 2; ++gated) {
++		uint32_t frames = nv.frames, ints = nv.ints, reads = 0;
++		for (unsigned i = 0; i < 12000u / NVT_TICK_MS; ++i) {
++			bool edge = nvt_edge();
++			if (!gated || edge) {
++				++reads;
++				if (!nvt_tick()) {
++					return false;
++				}
++			}
++			nvt_sleep(NVT_TICK_MS);
++		}
++		printf("SURYA TOUCH: way %u %s: reads=%u frames=%u edges=%u fingers=%u line=%#x\n",
++		    how, gated ? "gated" : "polled", reads, nv.frames - frames, nv.ints - ints,
++		    nv.downs, nvt_rd(nv.north, NVT_GPIO_IRQ * 0x1000u + 4u));
++		if (nv.downs) {
++			return true;
++		}
++	}
++	return false;
++}
++
 +static void
 +nvt_thread(void *arg, wait_result_t result)
 +{
@@ -733,9 +806,27 @@
 +	for (unsigned i = 0; i < 4; ++i) {
 +		nvt_pin(nv.west, NVT_GPIO_SPI + i, (2u << 2) | (2u << 6)); /* qup00, 6 mA */
 +	}
++	const uint32_t irq = NVT_GPIO_IRQ * 0x1000u;
++	printf("SURYA TOUCH: gpio8 %#x/%#x gpio9 %#x/%#x intr %#x\n",
++	    nvt_rd(nv.north, NVT_GPIO_RST * 0x1000u), nvt_rd(nv.north, NVT_GPIO_RST * 0x1000u + 4u),
++	    nvt_rd(nv.north, irq), nvt_rd(nv.north, irq + 4u), nvt_rd(nv.north, irq + 8u));
 +	nvt_pin(nv.north, NVT_GPIO_IRQ, 3u | (3u << 6));
-+	if (!nvt_probe() || nvt_download()) {
-+		goto out;
++	/* Latch rising edges in the raw status; no interrupt is routed. */
++	nvt_wr(nv.north, irq + 8u, (nvt_rd(nv.north, irq + 8u) & ~0x1fu) | (1u << 1) | (1u << 2) | (1u << 4));
++	/* Go round the ways to start the IC until a finger shows up, then stay there. */
++	for (unsigned way = 0, failed = 0; ; way = (way + 1u) % 3u) {
++		if (nv.dead || failed == 3) {
++			goto out;
++		}
++		printf("SURYA TOUCH: way %u\n", way);
++		if (!nvt_start(way)) {
++			++failed;
++			continue;
++		}
++		failed = 0;
++		if (nvt_try(way)) {
++			break;
++		}
 +	}
 +	printf("SURYA TOUCH: ready\n");
 +	while (nvt_tick()) {
