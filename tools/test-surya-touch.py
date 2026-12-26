@@ -29,6 +29,7 @@ STUB = r'''
 #define ETIMEDOUT 60
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define NSEC_PER_MSEC 1000000u
+#define NSEC_PER_SEC 1000000000u
 #define THREAD_UNINT 0
 #define THREAD_CONTINUE_NULL NULL
 #define KERN_SUCCESS 0
@@ -38,6 +39,7 @@ typedef int kern_return_t, wait_result_t; typedef void *thread_t; typedef void *
 typedef void (*thread_continue_t)(void *, wait_result_t);
 void delay(int us);
 void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *out);
+void clock_get_uptime(uint64_t *out);
 int assert_wait_deadline(void *e, int how, uint64_t d);
 int thread_block(thread_continue_t c);
 kern_return_t kernel_thread_start(thread_continue_t c, void *arg, thread_t *t);
@@ -58,7 +60,8 @@ enum { GCC = 0x100000, NORTH = 0x3900000, WEST = 0x3500000, SE = 0x880000 };
 static uint32_t gcc[0x60000 / 4], north[0x10000 / 4], west[0x38000 / 4], se[0x4000 / 4];
 static uint8_t mem[0x800080], fw[1 << 20], frame[8192];
 static unsigned fw_len, page, total, txn, rxw, rxr, irq, op, max_rx, frames, downloads;
-static unsigned long long now_ms;
+static unsigned long long now_us;
+#define now_ms (now_us / 1000)
 static int have_node = 1, have_fw = 1, enabled = 1, trim0 = 0x0c, corrupt, stuck;
 /* As measured on the phone: the first read after a page switch returns stale bytes (here the
  * info block), later ones the current frame; now and then an empty frame turns up in between. */
@@ -70,6 +73,8 @@ static unsigned ereads;
 static int eng_low, threads, hid_events, down[10], hx[10], hy[10];
 static thread_continue_t entry;
 static void (*scenario)(void);
+static void kept(void);
+static int only = -1;
 
 static uint32_t le(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint32_t le24(uint32_t a) { return le(mem + a) & 0xffffff; }
@@ -175,16 +180,20 @@ void nvt_wr(vm_offset_t b, uint32_t o, uint32_t v)
 	}
 }
 
-void delay(int us) { (void)us; }
-void clock_interval_to_deadline(uint32_t n, uint32_t s, uint64_t *d) { (void)s; *d = n; now_ms += n; }
-int assert_wait_deadline(void *e, int h, uint64_t d) { (void)e; (void)h; (void)d; return 0; }
+void delay(int us) { now_us += (unsigned)us; }
+void clock_get_uptime(uint64_t *out) { *out = now_us; }
+void clock_interval_to_deadline(uint32_t n, uint32_t s, uint64_t *d) { *d = now_us + (uint64_t)n * (s / 1000); }
+int assert_wait_deadline(void *e, int h, uint64_t d) { (void)e; (void)h; now_us = d; return 0; }
 int thread_block(thread_continue_t c) { (void)c; if (scenario) scenario(); return 0; }
 kern_return_t kernel_thread_start(thread_continue_t c, void *a, thread_t *t) { (void)a; entry = c; threads++; *t = &threads; return 0; }
 void thread_deallocate(thread_t t) { (void)t; }
 kern_return_t thread_terminate(thread_t t) { (void)t; return 0; }
 thread_t current_thread(void) { return &threads; }
 vm_offset_t ml_io_map(vm_offset_t a, vm_size_t s) { (void)s; return a; }
-bool PE_parse_boot_argn(const char *n, void *o, int s) { (void)s; if (!strcmp(n, "suryatouch")) *(int *)o = enabled; return true; }
+bool PE_parse_boot_argn(const char *n, void *o, int s) { (void)s; if (!strcmp(n, "suryatouch")) *(int *)o = enabled;
+	if (!strcmp(n, "suryatouchhow") && scenario == kept) *(int *)o = 0;
+	if (!strcmp(n, "suryatouchmode") && only >= 0) *(int *)o = only;
+	return true; }
 int SecureDTLookupEntry(const DTEntry s, const char *p, DTEntry *e) { (void)s; *e = mem; return !strcmp(p, "/surya-touch") && have_node; }
 int SecureDTGetProperty(const DTEntry e, const char *n, void const **v, unsigned int *z) { (void)e; *v = fw; *z = fw_len; return !strcmp(n, "firmware") && have_fw; }
 void sweet_hid_touch(int f, int d, int x, int y) { CHECK(f >= 0 && f < 10); hid_events++; down[f] = d; hx[f] = x; hy[f] = y; }
@@ -222,8 +231,9 @@ static void live(void)
 	case 4: CHECK(down[9] && hid_events == 4); clear(0xff); ev[0] = 0; break;              /* release frame */
 	case 5: CHECK(!down[9] && hid_events == 5);
 		clear(0xff); finger(0, 0, 0, 0, 0); finger(1, 2, 1, 4000, 5); finger(2, 31, 1, 5, 5); break;
-	case 6: CHECK(hid_events == 5); break;
-	case 7: swipe = 1; break;
+	case 6: CHECK(hid_events == 5);
+		clear(0xff); ev[0] = 0; memset(ev + 6, 0x09, 4); break;     /* a read that met a write */
+	case 7: CHECK(hid_events == 5); swipe = 1; break;
 	case 8: CHECK(swipe == 0 && down[4] && hid_events >= 5 + 14); clear(0xff); ev[0] = 0; break;
 	case 9: CHECK(!down[4]); crash = 1; break;                          /* firmware crash */
 	case 16: CHECK(downloads == 2); clear(0xff); finger(0, 3, 1, 7, 9); break;
@@ -241,6 +251,18 @@ static void kept(void)
 	if (n == 5000) { CHECK(down[0]); clear(0xff); ev[0] = 0; }
 	if (n == 5100) { CHECK(!down[0]); stuck = 1; }
 	if (n > 700 && n < 5000) CHECK(hid_events == 1);     /* held still: neither lifted nor repeated */
+}
+
+/* Every way to read must deliver a tap. */
+static void tap(void)
+{
+	static unsigned long long t0;
+	static int stage;
+	if (!booted) return;
+	if (!t0) t0 = now_ms + 1500;
+	if (stage == 0 && now_ms > t0) { clear(0xff); finger(0, 1, 1, 100, 200); stage = 1; }
+	if (stage == 1 && now_ms > t0 + 400) { CHECK(down[0] && hx[0] == 100 && hy[0] == 200); clear(0xff); ev[0] = 0; stage = 2; }
+	if (stage == 2 && now_ms > t0 + 900) { CHECK(!down[0] && hid_events == 2); stuck = 1; }
 }
 
 int main(int argc, char **argv)
@@ -261,6 +283,7 @@ int main(int argc, char **argv)
 	if (!strcmp(mode, "otheric")) trim0 = 0x0a;
 	if (!strcmp(mode, "badcrc")) corrupt = 1;
 	if (!strcmp(mode, "noproto")) se[0x68 / 4] = 3 << 8;
+	if (!strncmp(mode, "mode", 4)) { only = atoi(mode + 4); scenario = tap; }
 	if (!strcmp(mode, "live")) scenario = live;
 	if (!strcmp(mode, "kept")) { scenario = kept; booted = 1; }
 	memcpy(mem + 0x1f64e, id, 6);
@@ -341,7 +364,7 @@ def main():
         failed = 0
         for mode, fw in (('live', 'good'), ('kept', 'good'), ('nonode', 'good'), ('nofw', 'good'), ('off', 'good'),
                          ('badfw', 'bad'), ('badfw', 'junk'), ('otheric', 'good'), ('badcrc', 'good'),
-                         ('noproto', 'good')):
+                         ('noproto', 'good')) + tuple((f'mode{i}', 'good') for i in range(8)):
             r = subprocess.run([exe, mode, os.path.join(d, fw + '.bin')], capture_output=True, text=True, timeout=30)
             print(f"{'ok  ' if r.returncode == 0 else 'FAIL'} {mode} ({fw})")
             if r.returncode:

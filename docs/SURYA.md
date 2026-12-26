@@ -2,12 +2,12 @@
 
 Port of ios-sweet to the POCO X3 NFC, which has the same SM7150 SoC as `sweet`.
 
-**Status (2026-12-26): iOS boots on a surya to the lock screen. Touch has not
-worked under iOS yet; the likely cause is found and fixed, not yet booted.** The
-driver selected the event page before every read, and the first read after a page
-switch returns stale bytes. Measured in recovery with a moving finger: 8 finger
-frames in 799 reads that way, 196 in 813 with the page selected once, as the
-vendor driver does.
+**Status (2026-12-26): iOS boots on a surya to the lock screen. Touch does not
+work under iOS and the cause is open.** The same polling reads positions in
+recovery with the vendor driver blocked; under iOS the IC answers, but its
+reports stay empty. The driver now tries several ways to read and logs the raw
+reports, the frame line and the sensor map. Boot-args: `suryatouchmode=N`,
+`suryatouchhow=N`. Details: NOTES.md.
 
 ## What differs from sweet
 
