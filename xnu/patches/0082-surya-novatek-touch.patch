@@ -10,7 +10,7 @@
  bsd/dev/unix_startup.c			standard
 --- /dev/null
 +++ b/bsd/dev/surya_touch.c
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,882 @@
 +/*
 + * POCO X3 NFC (surya) touch: Novatek NT36672C on QUPv3 SE0, polled FIFO SPI.
 + *
@@ -124,7 +124,8 @@
 +#define NVT_FINGERS     10u
 +#define NVT_W           1080
 +#define NVT_H           2400
-+#define NVT_TICK_MS     8u
++#define NVT_TICK_MS     4u
++#define NVT_LIFT_TICKS  12u             /* no finger for this many reads: lifted */
 +
 +struct nvt_part {
 +	uint32_t bin, sram, size, crc;
@@ -137,9 +138,9 @@
 +	struct nvt_part part[NVT_PARTS];
 +	unsigned parts, tx_depth;
 +	uint32_t irq;
-+	bool started, dead;
++	bool started, dead, primed;
 +	uint8_t info[8];
-+	uint32_t active, frames, downs, dumps, ints;
++	uint32_t active, frames, downs, dumps, ints, quiet, gap;
 +	uint8_t last[12];
 +	int x[NVT_FINGERS], y[NVT_FINGERS];
 +} nv;
@@ -399,6 +400,7 @@
 +nvt_page(uint32_t addr)
 +{
 +	const uint8_t p[2] = {(uint8_t)(addr >> 15), (uint8_t)(addr >> 7)};
++	nv.primed = false;
 +	return nvt_xfer(0xff, p, NULL, sizeof(p));
 +}
 +
@@ -613,7 +615,7 @@
 +
 +/*
 + * how 0: keep the firmware the IC already runs (it survives a warm reboot).
-+ * how 1: pulse the reset line only.  how 2: reset and download, as the vendor.
++ * how 2: reset and download, as the vendor.
 + */
 +static bool
 +nvt_start(unsigned how)
@@ -626,7 +628,7 @@
 +		(void)nvt_write8(NVT_ENG_RST, 0x5a);    /* sent with the reset line low */
 +		nvt_sleep(1);
 +		nvt_reset_pin(true);
-+		nvt_sleep(how == 1 ? 100 : 10);
++		nvt_sleep(10);
 +	}
 +	for (unsigned i = 0; i < 5 && !nv.dead; ++i) {
 +		if ((how < 2 || !nvt_bootloader_reset()) && !nvt_read(NVT_TRIM, id, sizeof(id))) {
@@ -666,9 +668,12 @@
 +}
 +
 +/*
-+ * The IC hands out each frame once. Until the next one, every address in the
-+ * event buffer answers with the firmware info block, which means "nothing new"
-+ * and not "no fingers": lifting has a frame of its own (00 ff ff ...).
++ * Select the event page once and then only read, as the vendor driver does:
++ * the first read after a page switch returns stale bytes, so a driver that
++ * selects the page before every read hardly ever sees a finger. Measured on
++ * the phone: 8 finger frames in 799 reads that way, 196 in 813 this way.
++ * Reads without a finger (00 ff.., ff ff.., the info block) also turn up in
++ * the middle of a swipe; only a run of them means the fingers are gone.
 + * EAGAIN: the firmware's watchdog pattern instead of a report.
 + */
 +static int
@@ -678,12 +683,17 @@
 +	int x[NVT_FINGERS] = {0}, y[NVT_FINGERS] = {0};
 +	uint32_t mask = 0;
 +	unsigned bad = 0;
-+	int err = nvt_read(NVT_EVENT, buf, sizeof(buf));
++	int err = 0;
 +
++	if (!nv.primed) {
++		err = nvt_read(NVT_EVENT, buf, sizeof(buf));    /* stale, dropped */
++		nv.primed = !err;
++	}
++	err = err ? err : nvt_xfer((uint8_t)(NVT_EVENT & 0x7fu), NULL, buf, sizeof(buf));
 +	if (err) {
 +		return err;
 +	}
-+	if (memcmp(buf, nv.last, sizeof(nv.last)) && nv.dumps < 150) {
++	if (buf[0] && buf[0] != 0xff && nv.dumps < 150 && memcmp(buf, nv.last, sizeof(nv.last))) {
 +		++nv.dumps;
 +		memcpy(nv.last, buf, sizeof(nv.last));
 +		printf("SURYA TOUCH: raw %02x%02x%02x%02x%02x%02x %02x%02x%02x%02x%02x%02x\n",
@@ -696,11 +706,7 @@
 +	if (bad == 6) {
 +		return EAGAIN;
 +	}
-+	if (!memcmp(buf, nv.info, sizeof(nv.info)) || buf[0] == 0xff) {
-+		return 0;
-+	}
-+	++nv.frames;
-+	for (unsigned i = 0; i < NVT_FINGERS; ++i) {
++	for (unsigned i = 0; i < NVT_FINGERS && memcmp(buf, nv.info, sizeof(nv.info)); ++i) {
 +		const uint8_t *p = buf + i * 6u;
 +		unsigned id = p[0] >> 3, state = p[0] & 7u;
 +		int px = (p[1] << 4) | (p[3] >> 4), py = (p[2] << 4) | (p[3] & 15);
@@ -712,14 +718,20 @@
 +		x[id - 1u] = MIN(px, NVT_W - 1);
 +		y[id - 1u] = MIN(py, NVT_H - 1);
 +	}
-+	nvt_report(mask, x, y);
++	if (mask) {
++		++nv.frames;
++		if (nv.active && nv.quiet > nv.gap) {
++			nv.gap = nv.quiet;
++		}
++		nv.quiet = 0;
++		nvt_report(mask, x, y);
++	} else if (++nv.quiet == NVT_LIFT_TICKS) {
++		nvt_report(0, x, y);
++	}
 +	return 0;
 +}
 +
-+/*
-+ * One tick of the main loop; false stops the driver. Frames come every 8.5 ms
-+ * and wait to be read, so polling needs no interrupt from GPIO9.
-+ */
++/* One tick of the main loop; false stops the driver. Frames come every 8.5 ms. */
 +static bool
 +nvt_tick(void)
 +{
@@ -756,30 +768,23 @@
 +	return edge;
 +}
 +
-+/* 12 s of polling, then 12 s of reading on the frame line only. True: fingers seen. */
++/* Poll for the given time, or until a finger shows up if asked. False: the driver must stop. */
 +static bool
-+nvt_try(unsigned how)
++nvt_run(unsigned how, unsigned seconds, bool until_finger)
 +{
-+	for (unsigned gated = 0; gated < 2; ++gated) {
-+		uint32_t frames = nv.frames, ints = nv.ints, reads = 0;
-+		for (unsigned i = 0; i < 12000u / NVT_TICK_MS; ++i) {
-+			bool edge = nvt_edge();
-+			if (!gated || edge) {
-+				++reads;
-+				if (!nvt_tick()) {
-+					return false;
-+				}
-+			}
-+			nvt_sleep(NVT_TICK_MS);
-+		}
-+		printf("SURYA TOUCH: way %u %s: reads=%u frames=%u edges=%u fingers=%u line=%#x\n",
-+		    how, gated ? "gated" : "polled", reads, nv.frames - frames, nv.ints - ints,
-+		    nv.downs, nvt_rd(nv.north, NVT_GPIO_IRQ * 0x1000u + 4u));
-+		if (nv.downs) {
-+			return true;
-+		}
++	uint32_t frames = nv.frames, ints = nv.ints, reads = 0;
++	bool ok = true;
++
++	for (unsigned i = 0; ok && i < seconds * 1000u / NVT_TICK_MS && !(until_finger && nv.downs); ++i) {
++		(void)nvt_edge();
++		++reads;
++		ok = nvt_tick();
++		nvt_sleep(NVT_TICK_MS);
 +	}
-+	return false;
++	printf("SURYA TOUCH: way %u: reads=%u finger frames=%u edges=%u fingers=%u longest gap=%u reads line=%#x\n",
++	    how, reads, nv.frames - frames, nv.ints - ints, nv.downs, nv.gap,
++	    nvt_rd(nv.north, NVT_GPIO_IRQ * 0x1000u + 4u));
++	return ok;
 +}
 +
 +static void
@@ -813,27 +818,31 @@
 +	nvt_pin(nv.north, NVT_GPIO_IRQ, 3u | (3u << 6));
 +	/* Latch rising edges in the raw status; no interrupt is routed. */
 +	nvt_wr(nv.north, irq + 8u, (nvt_rd(nv.north, irq + 8u) & ~0x1fu) | (1u << 1) | (1u << 2) | (1u << 4));
-+	/* Go round the ways to start the IC until a finger shows up, then stay there. */
-+	for (unsigned way = 0, failed = 0; ; way = (way + 1u) % 3u) {
-+		if (nv.dead || failed == 3) {
++	/*
++	 * Firmware kept from a warm reboot may be asleep: without a finger in the
++	 * first minute, reset and download once, as the vendor does on resume.
++	 */
++	unsigned way = 0;
++	if (nvt_start(way) && !nvt_run(way, 60, true)) {
++		goto out;
++	}
++	if (!nv.downs) {
++		way = 2;
++		if (!nvt_start(way)) {
 +			goto out;
 +		}
-+		printf("SURYA TOUCH: way %u\n", way);
-+		if (!nvt_start(way)) {
-+			++failed;
-+			continue;
-+		}
-+		failed = 0;
-+		if (nvt_try(way)) {
-+			break;
++	}
++	printf("SURYA TOUCH: ready (way %u)\n", way);
++	for (unsigned i = 0; i < 20; ++i) {
++		if (!nvt_run(way, 15, false)) {
++			goto out;
 +		}
 +	}
-+	printf("SURYA TOUCH: ready\n");
 +	while (nvt_tick()) {
 +		nvt_sleep(NVT_TICK_MS);
 +	}
-+	nvt_report(0, nv.x, nv.y);
 +out:
++	nvt_report(0, nv.x, nv.y);
 +	printf("SURYA TOUCH: stopped\n");
 +	(void)thread_terminate(current_thread());
 +	thread_block(THREAD_CONTINUE_NULL);

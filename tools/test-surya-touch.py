@@ -60,11 +60,13 @@ static uint8_t mem[0x800080], fw[1 << 20], frame[8192];
 static unsigned fw_len, page, total, txn, rxw, rxr, irq, op, max_rx, frames, downloads;
 static unsigned long long now_ms;
 static int have_node = 1, have_fw = 1, enabled = 1, trim0 = 0x0c, corrupt, stuck;
-/* As measured on the phone: a frame is served to one read, then the info block repeats. */
+/* As measured on the phone: the first read after a page switch returns stale bytes (here the
+ * info block), later ones the current frame; now and then an empty frame turns up in between. */
 static uint8_t ev[128];
 static const uint8_t info[20] = {0xc3, 0x3c, 0x12, 0x24, 0x04, 0x38, 0x09, 0x60, 0x0e, 0x0a,
 	0x00, 0x01, 0x01, 0x01, 0x00, 0x10, 0x00, 0x07, 0xff, 0xff};
-static int booted, pending, serving;
+static int booted, stale, after_page, blank;
+static unsigned ereads;
 static int eng_low, threads, hid_events, down[10], hx[10], hy[10];
 static thread_continue_t entry;
 static void (*scenario)(void);
@@ -91,7 +93,7 @@ static void boot_fw(void)
 	CHECK(mem[0x3f30e] & 0x80);
 	CHECK(mem[0x22d50] == 0xae && mem[0x22d60] == 0);
 	if (corrupt) return;
-	booted = pending = 1;
+	booted = 1;
 	memset(ev, 0, sizeof(ev));
 	ev[0x60] = 0xa2;
 }
@@ -109,7 +111,7 @@ static void frame_done(void)
 {
 	frames++;
 	if (op == 1) {
-		if (frame[0] == 0xff) { CHECK(total == 3); page = frame[1] << 15 | frame[2] << 7; }
+		if (frame[0] == 0xff) { CHECK(total == 3); page = frame[1] << 15 | frame[2] << 7; after_page = 1; }
 		else {
 			CHECK(frame[0] & 0x80);
 			for (unsigned i = 1; i < total; i++) ic_write(page + (frame[0] & 0x7f) + i - 1, frame[i]);
@@ -136,7 +138,8 @@ uint32_t nvt_rd(vm_offset_t b, uint32_t o)
 			unsigned i = rxr * 4 + j;
 			unsigned at = (frame[0] & 0x7f) + i - 2;
 			uint8_t v = i < 2 ? 0xee : !booted || page != 0x22d00 ? mem[page + at] :
-			    serving && at < sizeof(ev) ? ev[at] : info[(i - 2) % 20];
+			    at >= 0x50 && at < 0x78 ? ev[at] : stale || at >= 0x78 ? info[(i - 2) % 20] :
+			    blank ? (at ? 0xff : 0) : ev[at];
 			if (i < total) w |= (uint32_t)v << 8 * j;
 		}
 		rxr++;
@@ -156,8 +159,9 @@ void nvt_wr(vm_offset_t b, uint32_t o, uint32_t v)
 	if (o == 0x618) irq &= ~v;
 	if (o == 0x604 && (v & 2)) { irq |= 1 << 5; total = txn = rxw = rxr = 0; }
 	if (o == 0x600) {
-		if (v >> 27 == 3 && booted && page == 0x22d00) { serving = pending; pending = 0; }
-		op = v >> 27; total = se[0x26c / 4]; txn = rxw = rxr = 0;
+		if (v >> 27 == 3 && booted && page == 0x22d00) blank = ++ereads % 4 == 0 && ev[0] != 0xfd;
+		op = v >> 27; if (op == 3) { stale = after_page; after_page = 0; }
+		total = se[0x26c / 4]; txn = rxw = rxr = 0;
 		CHECK((op == 1 || op == 3) && total && total <= sizeof(frame));
 		if (op == 3) CHECK(se[0x270 / 4] == total);
 		CHECK(se[0x260 / 4] == 0x7f8fe && se[0x264 / 4] == 0xffefe && se[0x268 / 4] == 4);
@@ -190,17 +194,18 @@ static void finger(int slot, int id, int state, int x, int y)
 	uint8_t *p = ev + slot * 6;
 	p[0] = id << 3 | state; p[1] = x >> 4; p[2] = y >> 4; p[3] = (x & 15) << 4 | (y & 15);
 	p[4] = 6; p[5] = 1;
-	pending = 1;
 }
-static void clear(int v) { memset(ev, v, sizeof(ev)); pending = 1; }
+static void clear(int v) { memset(ev, v, sizeof(ev)); if (v == 0xff) ev[0x60] = 0xa2; }
 
 static unsigned step, crash, swipe;
 static void live(void)
 {
 	static unsigned long long t0;
-	/* The crash pattern stays until the reload; a swipe is a new frame every tick. */
+	/* The crash pattern stays until the reload; a swipe is a new frame every tick,
+	 * of which one in four is lost to an empty read. */
 	if (crash && downloads == 1) clear(0xfd);
-	if (swipe && booted) {
+	if (swipe >= 100 && booted && ++swipe == 106) { swipe = 0; finger(0, 10, 2, 1080, 2400); }
+	if (swipe && swipe < 100 && booted) {
 		clear(0xff); finger(0, 5, 2, 500, 100 + 50 * (int)swipe);
 		swipe = swipe == 20 ? 0 : swipe + 1;
 	}
@@ -213,13 +218,13 @@ static void live(void)
 		clear(0xff); finger(0, 1, 2, 541, 1200); finger(1, 10, 1, 1080, 2400); break;
 	case 2: CHECK(down[0] && hx[0] == 541 && hy[0] == 1200 && down[9] && hx[9] == 1079 && hy[9] == 2399);
 		clear(0xff); finger(0, 10, 2, 1080, 2400); break;          /* finger 1 lifted */
-	case 3: CHECK(!down[0] && down[9]); clear(0xff); break;             /* torn frame: ignored */
-	case 4: CHECK(down[9]); clear(0xff); ev[0] = 0; break;              /* release frame */
+	case 3: CHECK(!down[0] && down[9]); clear(0xff); swipe = 100; break;     /* a few reads of ff: no lift */
+	case 4: CHECK(down[9] && hid_events == 4); clear(0xff); ev[0] = 0; break;              /* release frame */
 	case 5: CHECK(!down[9] && hid_events == 5);
 		clear(0xff); finger(0, 0, 0, 0, 0); finger(1, 2, 1, 4000, 5); finger(2, 31, 1, 5, 5); break;
 	case 6: CHECK(hid_events == 5); break;
 	case 7: swipe = 1; break;
-	case 8: CHECK(swipe == 0 && down[4] && hid_events >= 5 + 20); clear(0xff); ev[0] = 0; break;
+	case 8: CHECK(swipe == 0 && down[4] && hid_events >= 5 + 14); clear(0xff); ev[0] = 0; break;
 	case 9: CHECK(!down[4]); crash = 1; break;                          /* firmware crash */
 	case 16: CHECK(downloads == 2); clear(0xff); finger(0, 3, 1, 7, 9); break;
 	case 17: CHECK(down[2] && hx[2] == 7 && hy[2] == 9); stuck = 1; break; /* bus dies */
@@ -232,9 +237,10 @@ static void kept(void)
 {
 	static unsigned n;
 	if (++n == 300) { clear(0xff); finger(0, 1, 1, 10, 20); }
-	if (n == 400) CHECK(down[0] && hx[0] == 10 && hy[0] == 20 && !downloads);
+	if (n == 600) CHECK(down[0] && hx[0] == 10 && hy[0] == 20 && !downloads);
 	if (n == 5000) { CHECK(down[0]); clear(0xff); ev[0] = 0; }
 	if (n == 5100) { CHECK(!down[0]); stuck = 1; }
+	if (n > 700 && n < 5000) CHECK(hid_events == 1);     /* held still: neither lifted nor repeated */
 }
 
 int main(int argc, char **argv)
